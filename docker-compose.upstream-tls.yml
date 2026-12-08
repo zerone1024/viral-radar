@@ -1,0 +1,10 @@
+# Mode C: Trusted Upstream TLS Gateway Loopback HTTP ([P1-7])
+# Usage: docker compose -f docker-compose.base.yml -f docker-compose.upstream-tls.yml up -d
+# Publishes ONLY 127.0.0.1:${PROXY_HTTP_PORT:-8080}:80 on `proxy` (no residual 443 or 8443); `backend` has zero host ports.
+
+services:
+  proxy:
+    ports:
+      - "127.0.0.1:${PROXY_HTTP_PORT:-8080}:80"
+    volumes:
+      - ./deploy/Caddyfile.upstream:/etc/caddy/Caddyfile:ro

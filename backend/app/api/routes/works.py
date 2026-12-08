@@ -1,0 +1,552 @@
+from __future__ import annotations
+
+import asyncio
+from collections import defaultdict
+import json
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Path, Query, Request
+from fastapi.responses import JSONResponse
+
+from app.collectors.base import StandardizedAccount, StandardizedPost
+from app.schemas.api import ManualTranscriptPayload, TranscriptExtractPayload, WorksImportPayload
+from app.services.sop_service import format_sop_row
+
+router = APIRouter(tags=["Works"])
+
+
+def _list_works_sync(
+    container,
+    *,
+    platform: str | None,
+    grade: str | None,
+    booms_only: bool,
+    life: str | None,
+    creator_id: int | None,
+    include_demo: bool,
+    q: str | None,
+    sort_by: str,
+    sort_order: str,
+    page: int,
+    page_size: int,
+) -> dict[str, Any]:
+    with container.db.read_connection() as conn:
+        clauses: list[str] = []
+        params: list[Any] = []
+
+        if not include_demo:
+            clauses.append("(w.is_demo = 0 OR w.is_protected_asset = 1)")
+        if platform in ("douyin", "xhs", "youtube"):
+            clauses.append("w.platform = ?")
+            params.append(platform)
+        if grade:
+            grades = [g.strip() for g in grade.split(",") if g.strip() in ("T3", "T2", "T1", "low_quality", "ordinary")]
+            if grades:
+                placeholders = ",".join("?" for _ in grades)
+                clauses.append(f"w.grade IN ({placeholders})")
+                params.extend(grades)
+        elif booms_only:
+            clauses.append("w.grade IN ('T3', 'T2', 'T1')")
+
+        if creator_id is not None:
+            clauses.append("w.creator_id = ?")
+            params.append(creator_id)
+
+        if life in ("长青", "时效"):
+            clauses.append("COALESCE(a2.life, a1.life) = ?")
+            params.append(life)
+
+        if q and q.strip():
+            kw = f"%{q.strip()}%"
+            clauses.append("(w.title LIKE ? OR w.author_name_snapshot LIKE ? OR w.platform_work_id LIKE ?)")
+            params.extend([kw, kw, kw])
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        join_sql = (
+            "LEFT JOIN analyses a1 ON a1.work_id = w.id AND a1.level = 'L1' "
+            "LEFT JOIN analyses a2 ON a2.work_id = w.id AND a2.level = 'L2' "
+        )
+
+        total = int(
+            conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM works w {join_sql} {where_sql}",
+                tuple(params),
+            ).fetchone()["cnt"]
+        )
+
+        sort_col_map = {
+            "create_time": "w.create_time",
+            "r_value": "w.r_value",
+            "m_value": "w.m_value",
+            "likes": "w.likes",
+        }
+        order_col = sort_col_map.get(sort_by, "w.create_time")
+        direction = "ASC" if sort_order.lower() == "asc" else "DESC"
+        offset = (page - 1) * page_size
+
+        rows = conn.execute(
+            f"SELECT w.*, "
+            f"COALESCE(a2.life, a1.life) AS life, "
+            f"(a1.id IS NOT NULL) AS has_l1, "
+            f"(a2.id IS NOT NULL) AS has_l2 "
+            f"FROM works w {join_sql} {where_sql} "
+            f"ORDER BY {order_col} {direction}, w.id DESC LIMIT ? OFFSET ?",
+            (*params, page_size, offset),
+        ).fetchall()
+
+        items = []
+        for r in rows:
+            d = dict(r)
+            d["is_demo"] = bool(d["is_demo"])
+            d["is_protected_asset"] = bool(d["is_protected_asset"])
+            d["is_frozen"] = bool(d["is_frozen"])
+            d["cold_start"] = bool(d["cold_start"])
+            d["has_l1"] = bool(d["has_l1"])
+            d["has_l2"] = bool(d["has_l2"])
+            d["cover_proxy_url"] = f"/api/v1/media/covers/{d['id']}"
+            items.append(d)
+
+        return {
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "items": items,
+        }
+
+
+def execute_batch_works_import_sync(
+    container,
+    payload: WorksImportPayload,
+    *,
+    trigger_type: str = "import",
+) -> dict[str, Any]:
+    """Shared batch work import handler for both management `/works/import` and machine `/sync/*`."""
+    is_demo_int = 1 if payload.is_demo else 0
+    existing_scan_id = container.ingestion_service.is_batch_already_processed(is_demo_int, payload.batch_id)
+    if existing_scan_id is not None:
+        return {
+            "scan_id": existing_scan_id,
+            "batch_id": payload.batch_id,
+            "deduplicated_batch": True,
+            "creators_processed": 0,
+            "works_upserted": 0,
+            "booms_found": 0,
+        }
+
+    now_iso = container.clock.now_shanghai_iso()
+    batch_obs = (
+        str(payload.observed_at)
+        if payload.observed_at is not None
+        else now_iso
+    )
+
+    # Normalize nested creators + flat items into grouped creator batches
+    grouped: list[dict[str, Any]] = []
+    for c in payload.creators:
+        grouped.append(
+            {
+                "platform": c.platform,
+                "platform_id": c.platform_id,
+                "account": StandardizedAccount(
+                    name=c.name,
+                    followers=c.followers,
+                    avatar_url=c.avatar_url,
+                    profile_url=c.profile_url,
+                ),
+                "observed_at": c.observed_at if c.observed_at is not None else batch_obs,
+                "posts": [
+                    StandardizedPost(
+                        id=p.id,
+                        title=p.title,
+                        create_time=p.create_time,
+                        likes=p.likes,
+                        comments=p.comments,
+                        collects=p.collects,
+                        shares=p.shares,
+                        views=p.views,
+                        content_type=p.content_type,
+                        cover_url=p.cover_url,
+                        work_url=p.work_url,
+                    )
+                    for p in c.posts
+                ],
+                "post_obs": {p.id: p.observed_at for p in c.posts if p.observed_at is not None},
+                "post_trs": {p.id: p.transcript for p in c.posts if p.transcript},
+            }
+        )
+
+    if payload.items:
+        by_creator: dict[tuple[str, str], list[Any]] = defaultdict(list)
+        for it in payload.items:
+            by_creator[(it.platform, it.platform_id)].append(it)
+        for (plat, pid), items in by_creator.items():
+            first = items[0]
+            grouped.append(
+                {
+                    "platform": plat,
+                    "platform_id": pid,
+                    "account": StandardizedAccount(
+                        name=first.author_name,
+                        followers=first.followers,
+                    ),
+                    "observed_at": batch_obs,
+                    "posts": [
+                        StandardizedPost(
+                            id=it.id,
+                            title=it.title,
+                            create_time=it.create_time,
+                            likes=it.likes,
+                            comments=it.comments,
+                            collects=it.collects,
+                            shares=it.shares,
+                            views=it.views,
+                            content_type=it.content_type,
+                            cover_url=it.cover_url,
+                            work_url=it.work_url,
+                        )
+                        for it in items
+                    ],
+                    "post_obs": {it.id: it.observed_at for it in items if it.observed_at is not None},
+                    "post_trs": {it.id: it.transcript for it in items if it.transcript},
+                }
+            )
+
+    with container.db.write_transaction() as conn:
+        cur = conn.execute(
+            "INSERT INTO scan_log("
+            "scope, trigger_type, collector_mode, is_demo_domain, external_batch_id, "
+            "status, total_creators, started_at, created_at"
+            ") VALUES ('import', ?, ?, ?, ?, 'running', ?, ?, ?)",
+            (
+                trigger_type,
+                container.config.collector_mode,
+                is_demo_int,
+                payload.batch_id.strip() if payload.batch_id else None,
+                len(grouped),
+                now_iso,
+                now_iso,
+            ),
+        )
+        scan_id = int(cur.lastrowid)
+
+    works_upserted = 0
+    booms_found = 0
+    for g in grouped:
+        res = container.ingestion_service.ingest_creator_batch(
+            is_demo=is_demo_int,
+            platform=g["platform"],
+            platform_id=g["platform_id"],
+            account=g["account"],
+            posts=g["posts"],
+            batch_observed_at=g["observed_at"],
+            batch_id=payload.batch_id.strip() if payload.batch_id else None,
+            post_observed_overrides=g["post_obs"],
+            post_transcripts=g["post_trs"],
+        )
+        works_upserted += int(res["works_upserted"])
+        booms_found += int(res["booms_found"])
+
+    fin_iso = container.clock.now_shanghai_iso()
+    with container.db.write_transaction() as conn:
+        conn.execute(
+            "UPDATE scan_log SET status = 'completed', success_count = ?, works_upserted = ?, "
+            "booms_found = ?, finished_at = ? WHERE id = ?",
+            (len(grouped), works_upserted, booms_found, fin_iso, scan_id),
+        )
+
+    container.wake_workers()
+    return {
+        "scan_id": scan_id,
+        "batch_id": payload.batch_id,
+        "deduplicated_batch": False,
+        "creators_processed": len(grouped),
+        "works_upserted": works_upserted,
+        "booms_found": booms_found,
+    }
+
+
+def _describe_l1_status_text(work: dict[str, Any], l1_analysis: Any, l1_q: dict[str, Any] | None, ledger: dict[str, Any]) -> tuple[str, str]:
+    if l1_analysis is not None:
+        return "completed", "L1 快评已生成"
+    if not work["is_frozen"] or work["grade"] not in ("T3", "T2", "T1"):
+        return "below_threshold", "未达爆款门槛"
+    if l1_q is None:
+        return "none", "未入队（可手动触发）"
+    st = str(l1_q["status"])
+    br = l1_q.get("blocked_reason")
+    if st == "pending":
+        if br == "l1_restore_hold" or ledger.get("reconciliation_hold"):
+            return "restore_hold", "历史备份恢复保护中：今日付费 L1 已冻结，次日 00:00 自动恢复"
+        if br == "l1_pricing_unconfigured":
+            return "pricing_unconfigured", "L1 单价未配置或新端点费率未确认（已暂停付费调用）"
+        if br == "l1_quota_exhausted":
+            return "quota_exhausted", "今日 L1 预算/条数已达上限，次日 00:00 自动恢复"
+        return "pending", "队列排队中"
+    if st == "processing":
+        return "processing", "L1 正在分析中"
+    if st == "failed":
+        return "failed", f"L1 分析失败（{l1_q.get('last_error') or '可手动重试'}）"
+    return st, st
+
+
+def _describe_l2_status_text(work: dict[str, Any], l2_analysis: Any, l2_q: dict[str, Any] | None, tr: dict[str, Any] | None) -> tuple[str, str]:
+    if l2_analysis is not None:
+        return "completed", "L2 深度拆解已完成"
+    if l2_q is None:
+        if work["grade"] not in ("T3", "T2"):
+            return "below_threshold", "未达自动深度拆解门槛（支持手动入队）"
+        return "none", "尚未入队"
+    st = str(l2_q["status"])
+    if st == "pending":
+        if tr and tr.get("status") in ("pending", "processing"):
+            return "waiting_convergence", "等待前置证据收敛（逐字稿处理中）"
+        return "waiting_worker", "等待外部 L2 Worker 认领"
+    if st == "processing":
+        return "processing", f"L2 Worker 拆解中（租约至 {l2_q.get('lease_expires_at')}）"
+    if st == "failed":
+        return "failed", f"L2 拆解失败（{l2_q.get('last_error') or '已达重试上限'}）"
+    return st, st
+
+
+def _describe_transcript_status_text(work: dict[str, Any], tr: dict[str, Any] | None) -> tuple[str, str]:
+    if tr is None:
+        if work["grade"] not in ("T3", "T2", "T1"):
+            return "below_threshold", "未达自动提取门槛（可手动粘贴或触发提取）"
+        return "none", "暂无逐字稿（可手动粘贴）"
+    st = str(tr["status"])
+    if st == "completed":
+        return "completed", "人工录入逐字稿" if tr.get("source") == "manual" else f"已提取（来源: {tr.get('source')}）"
+    if st == "not_applicable":
+        return "not_applicable", "纯图文无音轨（不适用 ASR，可手动补充笔记）"
+    if st == "skipped_unconfigured":
+        return "skipped_unconfigured", "未配置 ASR 凭证（可手动粘贴逐字稿）"
+    if st == "pending":
+        return "pending", "队列排队中"
+    if st == "processing":
+        return "processing", "逐字稿提取中"
+    if st == "failed":
+        return "failed", f"提取失败（{tr.get('error_message') or '可手动粘贴或重试'}）"
+    return st, st
+
+
+def _get_work_detail_sync(container, work_id: int) -> dict[str, Any]:
+    l1_ledger = container.l1_service.get_today_ledger_summary()
+    with container.db.read_connection() as conn:
+        wrow = conn.execute("SELECT * FROM works WHERE id = ?", (work_id,)).fetchone()
+        if not wrow:
+            raise HTTPException(status_code=404, detail="work_not_found")
+        work = dict(wrow)
+        work["is_demo"] = bool(work["is_demo"])
+        work["is_protected_asset"] = bool(work["is_protected_asset"])
+        work["is_frozen"] = bool(work["is_frozen"])
+        work["cold_start"] = bool(work["cold_start"])
+        work["metric_missing_warning"] = bool(work["metric_missing_warning"])
+        work["cover_proxy_url"] = f"/api/v1/media/covers/{work_id}"
+
+        frozen_sample = None
+        if work.get("frozen_sample_json"):
+            try:
+                frozen_sample = json.loads(work["frozen_sample_json"])
+            except Exception:
+                frozen_sample = None
+
+        analyses_rows = conn.execute("SELECT * FROM analyses WHERE work_id = ?", (work_id,)).fetchall()
+        l1_analysis = None
+        l2_analysis = None
+        for ar in analyses_rows:
+            ad = dict(ar)
+            try:
+                ad["result"] = json.loads(ad["result_json"])
+            except Exception:
+                ad["result"] = {}
+            if ad["level"] == "L1":
+                l1_analysis = ad
+            elif ad["level"] == "L2":
+                l2_analysis = ad
+
+        tr_row = conn.execute("SELECT * FROM transcripts WHERE work_id = ?", (work_id,)).fetchone()
+        transcript = dict(tr_row) if tr_row else None
+
+        q_rows = conn.execute(
+            "SELECT id, task_type, enqueue_source, status, priority_grade, attempts, max_attempts, "
+            "blocked_reason, blocked_date, claimed_by, lease_expires_at, last_error, updated_at "
+            "FROM analysis_queue WHERE work_id = ? ORDER BY id DESC",
+            (work_id,),
+        ).fetchall()
+        latest_queues: dict[str, dict[str, Any]] = {}
+        for qr in q_rows:
+            tt = str(qr["task_type"])
+            if tt not in latest_queues:
+                latest_queues[tt] = dict(qr)
+
+        l1_code, l1_msg = _describe_l1_status_text(work, l1_analysis, latest_queues.get("L1"), l1_ledger)
+        l2_code, l2_msg = _describe_l2_status_text(work, l2_analysis, latest_queues.get("L2"), transcript)
+        tr_code, tr_msg = _describe_transcript_status_text(work, transcript)
+
+        snapshots = [
+            dict(sr)
+            for sr in conn.execute(
+                "SELECT snapshot_date, likes, comments, collects, shares, views, r_value, m_value, grade, observed_at "
+                "FROM work_snapshots WHERE work_id = ? ORDER BY snapshot_date ASC",
+                (work_id,),
+            ).fetchall()
+        ]
+
+        sop_rows = conn.execute(
+            "SELECT * FROM sop_patterns WHERE primary_work_id = ? ORDER BY id DESC",
+            (work_id,),
+        ).fetchall()
+        linked_sops = [format_sop_row(conn, sr) for sr in sop_rows]
+
+        eff_life = (
+            (l2_analysis and l2_analysis.get("life"))
+            or (l1_analysis and l1_analysis.get("life"))
+            or None
+        )
+
+        metric_unit_labels = {
+            "likes": "点赞",
+            "likes_plus_collects": "点赞 + 收藏",
+            "views": "播放量",
+        }
+        eff_metric = work.get("frozen_metric_name") or work.get("metric_name")
+
+        return {
+            "work": {**work, "life": eff_life},
+            "metric_unit_label": metric_unit_labels.get(str(eff_metric), str(eff_metric or "")),
+            "frozen_snapshot": {
+                "is_frozen": work["is_frozen"],
+                "frozen_metric_name": work["frozen_metric_name"],
+                "frozen_metric_label": metric_unit_labels.get(str(work["frozen_metric_name"]), str(work["frozen_metric_name"] or "")),
+                "frozen_baseline": work["frozen_baseline"],
+                "frozen_followers": work["frozen_followers"],
+                "frozen_tier": work["frozen_tier"],
+                "frozen_m_base": work["frozen_m_base"],
+                "scored_at": work["scored_at"],
+                "life": eff_life,
+                "sample": frozen_sample,
+            },
+            "l1_analysis": l1_analysis,
+            "l1_state": {"code": l1_code, "message": l1_msg, "queue": latest_queues.get("L1")},
+            "l2_analysis": l2_analysis,
+            "l2_state": {"code": l2_code, "message": l2_msg, "queue": latest_queues.get("L2")},
+            "transcript": transcript,
+            "transcript_state": {"code": tr_code, "message": tr_msg, "queue": latest_queues.get("transcript")},
+            "snapshots": snapshots,
+            "linked_sops": linked_sops,
+        }
+
+
+@router.get("/works")
+async def list_works(
+    request: Request,
+    platform: str | None = Query(default=None),
+    grade: str | None = Query(default=None),
+    booms_only: bool = Query(default=False),
+    life: str | None = Query(default=None),
+    creator_id: int | None = Query(default=None),
+    include_demo: bool = Query(default=True),
+    q: str | None = Query(default=None),
+    sort_by: str = Query(default="create_time"),
+    sort_order: str = Query(default="desc"),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=200),
+) -> dict[str, Any]:
+    return await asyncio.to_thread(
+        _list_works_sync,
+        request.app.state.container,
+        platform=platform,
+        grade=grade,
+        booms_only=booms_only,
+        life=life,
+        creator_id=creator_id,
+        include_demo=include_demo,
+        q=q,
+        sort_by=sort_by,
+        sort_order=sort_order,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.post("/works/import")
+async def import_works(request: Request, payload: WorksImportPayload) -> dict[str, Any]:
+    return await asyncio.to_thread(
+        execute_batch_works_import_sync,
+        request.app.state.container,
+        payload,
+        trigger_type="import",
+    )
+
+
+@router.get("/works/{work_id}")
+async def get_work_detail(request: Request, work_id: int = Path(..., ge=1)) -> dict[str, Any]:
+    return await asyncio.to_thread(_get_work_detail_sync, request.app.state.container, work_id)
+
+
+@router.post("/works/{work_id}/regrade")
+async def regrade_work(request: Request, work_id: int = Path(..., ge=1)) -> dict[str, Any]:
+    container = request.app.state.container
+    updated = await asyncio.to_thread(container.ingestion_service.regrade_frozen_work, work_id)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="work_not_found")
+    container.wake_workers()
+    return await asyncio.to_thread(_get_work_detail_sync, container, work_id)
+
+
+@router.post("/works/{work_id}/analyze/l1")
+async def trigger_work_l1(request: Request, work_id: int = Path(..., ge=1)):
+    container = request.app.state.container
+    try:
+        res = await asyncio.to_thread(container.l1_service.trigger_manual_l1, work_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="work_not_found") from exc
+
+    http_st = int(res.pop("http_status", 200))
+    if http_st != 200:
+        return JSONResponse(status_code=http_st, content={"detail": res.get("blocked"), **res})
+    container.wake_workers()
+    return res
+
+
+@router.post("/works/{work_id}/analyze/l2")
+async def trigger_work_l2(request: Request, work_id: int = Path(..., ge=1)) -> dict[str, Any]:
+    container = request.app.state.container
+    try:
+        return await asyncio.to_thread(container.l2_service.enqueue_manual_l2, work_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="work_not_found") from exc
+
+
+@router.put("/works/{work_id}/transcript")
+async def save_manual_transcript(
+    request: Request,
+    payload: ManualTranscriptPayload,
+    work_id: int = Path(..., ge=1),
+) -> dict[str, Any]:
+    container = request.app.state.container
+    try:
+        return await asyncio.to_thread(
+            container.transcript_service.save_manual_transcript,
+            work_id,
+            payload.content,
+            payload.language,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="work_not_found") from exc
+
+
+@router.post("/works/{work_id}/transcript/extract")
+async def extract_work_transcript(
+    request: Request,
+    payload: TranscriptExtractPayload | None = None,
+    work_id: int = Path(..., ge=1),
+) -> dict[str, Any]:
+    container = request.app.state.container
+    force = bool(payload.force_overwrite_manual) if payload else False
+    try:
+        res = await asyncio.to_thread(container.transcript_service.trigger_manual_extract, work_id, force)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="work_not_found") from exc
+    container.wake_workers()
+    return res

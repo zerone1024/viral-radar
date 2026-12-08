@@ -1,0 +1,38 @@
+# Python / Backend
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+backend/.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+dist/
+build/
+
+# Node / Frontend
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/dist-*/
+*.tsbuildinfo
+
+# Runtime Data & Secrets
+.env
+.env.local
+.env.*.local
+data/
+backups/
+covers/
+*.db
+*.db-wal
+*.db-shm
+*.db.tmp
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.log

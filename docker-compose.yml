@@ -1,0 +1,90 @@
+# Mode A (Default): Self-contained Internal CA HTTPS (`https://localhost:8443`)
+# Works both standalone (`docker compose up -d`) and overlaid (`docker compose -f docker-compose.base.yml -f docker-compose.yml up -d`).
+# Only `proxy` publishes 8443:443; `backend` strictly uses internal `expose: ["8000"]` with zero host ports.
+
+services:
+  proxy:
+    build:
+      context: .
+      dockerfile: deploy/proxy.Dockerfile
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "${PROXY_BIND_ADDR:-0.0.0.0}:${PROXY_HTTPS_PORT:-8443}:443"
+    environment:
+      - TZ=Asia/Shanghai
+      - SITE_ADDRESS=${SITE_ADDRESS:-localhost}
+      - BASIC_AUTH_USER=${BASIC_AUTH_USER:-admin}
+      - BASIC_AUTH_HASH=${BASIC_AUTH_HASH}
+    volumes:
+      - ${CADDYFILE_PATH:-./Caddyfile}:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - internal
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    expose:
+      - "8000"
+    environment:
+      - TZ=Asia/Shanghai
+      - DATA_DIR=/data
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - WORKER_API_TOKEN=${WORKER_API_TOKEN:-}
+      - BACKEND_BASIC_AUTH_ENABLED=false
+      - COLLECTOR_MODE=${COLLECTOR_MODE:-auto}
+      - TIKHUB_API_KEY=${TIKHUB_API_KEY:-}
+      - TIKHUB_BASE_URL=${TIKHUB_BASE_URL:-https://api.tikhub.io}
+      - L1_MODE=${L1_MODE:-auto}
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
+      - LLM_API_KEY=${LLM_API_KEY:-}
+      - L1_BASE_URL=${L1_BASE_URL:-https://api.deepseek.com/v1}
+      - L1_MODEL=${L1_MODEL:-deepseek-flash}
+      - TRANSCRIPT_MODE=${TRANSCRIPT_MODE:-auto}
+      - QUSHUIYIN_API_KEY=${QUSHUIYIN_API_KEY:-}
+      - QUSHUIYIN_API_URL=${QUSHUIYIN_API_URL:-https://api.qushuiyin.example/v1/parse}
+      - DASHSCOPE_API_KEY=${DASHSCOPE_API_KEY:-}
+      - DASHSCOPE_BASE_URL=${DASHSCOPE_BASE_URL:-https://dashscope.aliyuncs.com/api/v1}
+      - YTDLP_BIN=${YTDLP_BIN:-yt-dlp}
+      - WHISPER_API_KEY=${WHISPER_API_KEY:-}
+      - WHISPER_BASE_URL=${WHISPER_BASE_URL:-https://api.openai.com/v1}
+      - WHISPER_MODEL=${WHISPER_MODEL:-whisper-1}
+      - WHISPER_CLI_BIN=${WHISPER_CLI_BIN:-}
+    volumes:
+      - viral_radar_data:/data
+    networks:
+      - internal
+
+  backup:
+    image: alpine:3.20
+    restart: unless-stopped
+    depends_on:
+      - backend
+    environment:
+      - TZ=Asia/Shanghai
+      - DB_PATH=/data/viral_radar.db
+      - BACKUP_DIR=/data/backups
+      - RETENTION_DAYS=14
+    volumes:
+      - viral_radar_data:/data
+      - ./scripts/backup.sh:/usr/local/bin/backup.sh:ro
+    command: >
+      sh -c "apk add --no-cache sqlite tzdata >/dev/null &&
+             echo '30 4 * * * /usr/local/bin/backup.sh' > /etc/crontabs/root &&
+             crond -f -l 2"
+    networks:
+      - internal
+
+volumes:
+  viral_radar_data:
+  caddy_data:
+  caddy_config:
+
+networks:
+  internal:
+    driver: bridge

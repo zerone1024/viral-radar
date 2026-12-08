@@ -1,0 +1,30 @@
+https://{$SITE_ADDRESS:localhost} {
+    tls internal
+    header Strict-Transport-Security "max-age=31536000; includeSubDomains"
+
+    @machine_and_health {
+        path /api/v1/health /api/v1/worker/* /api/v1/sync/*
+    }
+    handle @machine_and_health {
+        reverse_proxy backend:8000
+    }
+    handle {
+        basic_auth {
+            {$BASIC_AUTH_USER} {$BASIC_AUTH_HASH}
+        }
+        handle /api/* {
+            reverse_proxy backend:8000
+        }
+        handle /docs* {
+            reverse_proxy backend:8000
+        }
+        handle /openapi.json {
+            reverse_proxy backend:8000
+        }
+        handle {
+            root * /srv/frontend
+            try_files {path} /index.html
+            file_server
+        }
+    }
+}

@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.viralradar.l2worker</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/python3</string>
+        <string>/path/to/viral-radar/scripts/l2_worker.py</string>
+        <string>--api-base</string>
+        <string>http://127.0.0.1:8000</string>
+        <string>--mode</string>
+        <string>api</string>
+        <string>--limit</string>
+        <string>5</string>
+        <string>--auto-create-sop</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>TZ</key>
+        <string>Asia/Shanghai</string>
+        <key>WORKER_API_TOKEN</key>
+        <string>REPLACE_WITH_YOUR_WORKER_TOKEN</string>
+        <key>L2_LLM_API_KEY</key>
+        <string>REPLACE_WITH_YOUR_LLM_KEY</string>
+    </dict>
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>5</integer>
+        <key>Minute</key>
+        <integer>15</integer>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>/tmp/viral_radar_l2worker.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/viral_radar_l2worker.err.log</string>
+</dict>
+</plist>
