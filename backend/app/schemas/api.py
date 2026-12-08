@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-import json
-import re
 from decimal import Decimal, InvalidOperation
+import json
+import math
+import re
 from typing import Any, Literal
 
 from pydantic import (
@@ -16,12 +17,61 @@ from pydantic import (
     model_validator,
 )
 
+from app.core.clock import format_shanghai_iso, parse_to_shanghai_dt
+from app.core.url_safety import is_valid_platform_work_url, validate_credential_free_endpoint_url
+
 PlatformType = Literal["douyin", "xhs", "youtube"]
 GradeType = Literal["T3", "T2", "T1", "low_quality", "ordinary"]
 LifeType = Literal["时效", "长青"]
 
 _CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGNORECASE)
 _HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+
+MAX_COMPUTABLE_BUDGET_USD = Decimal("10000.00")
+MAX_COMPUTABLE_PRICE_USD = Decimal("100000.00")
+L1_APPROVED_MAX_OUTPUT_TOKENS = 512
+
+
+def _validate_optional_timestamp(val: str | int | float | None) -> str | None:
+    """[P1-02] Strictly pre-validate and normalize any incoming observed_at timestamp to +08:00 ISO-8601."""
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        raise ValueError("boolean_not_valid_timestamp")
+    if isinstance(val, float) and not math.isfinite(val):
+        raise ValueError("non_finite_float_timestamp")
+    if isinstance(val, str) and not val.strip():
+        return None
+    dt = parse_to_shanghai_dt(val)
+    return format_shanghai_iso(dt)
+
+
+def _validate_finite_decimal_str(
+    val: str,
+    *,
+    allow_zero: bool,
+    max_val: Decimal,
+    field_name: str,
+) -> str:
+    """[P1-03] Reject NaN, Infinity, negative numbers, and uncomputable magnitudes."""
+    s = str(val).strip()
+    if not s:
+        raise ValueError(f"{field_name}_empty")
+    try:
+        d = Decimal(s)
+    except InvalidOperation as exc:
+        raise ValueError(f"invalid_decimal_{field_name}") from exc
+    if not d.is_finite():
+        raise ValueError(f"non_finite_decimal_{field_name}")
+    if allow_zero:
+        if d < 0:
+            raise ValueError(f"{field_name}_must_be_non_negative")
+    else:
+        if d <= 0:
+            raise ValueError(f"{field_name}_must_be_positive")
+    if d > max_val:
+        raise ValueError(f"{field_name}_exceeds_max_limit_{max_val}")
+    return s
 
 
 class L1ResultSchema(BaseModel):
@@ -114,10 +164,10 @@ class CreatorImportItem(BaseModel):
     name: str = ""
     avatar_url: str = ""
     profile_url: str = ""
-    followers: int = Field(default=0, ge=0)
+    followers: int | None = Field(default=None, ge=0)
     is_active: bool = True
     notes: str = ""
-    observed_at: str | int | float | None = None
+    observed_at: str | None = None
 
     @field_validator("platform_id")
     @classmethod
@@ -127,19 +177,29 @@ class CreatorImportItem(BaseModel):
             raise ValueError("platform_id_blank")
         return s
 
+    @field_validator("observed_at", mode="before")
+    @classmethod
+    def _norm_obs(cls, v: Any) -> str | None:
+        return _validate_optional_timestamp(v)
+
 
 class CreatorsImportPayload(BaseModel):
     items: list[CreatorImportItem] = Field(..., min_length=1)
     is_demo: bool = False
     batch_id: str | None = None
-    observed_at: str | int | float | None = None
+    observed_at: str | None = None
+
+    @field_validator("observed_at", mode="before")
+    @classmethod
+    def _norm_obs(cls, v: Any) -> str | None:
+        return _validate_optional_timestamp(v)
 
 
 class PostImportItem(BaseModel):
     id: str = Field(..., min_length=1, max_length=256)
     title: str = ""
-    create_time: int = Field(default=0, ge=0)
-    likes: int = Field(default=0)
+    create_time: int | None = Field(default=None, ge=0)
+    likes: int | None = Field(default=None)
     comments: int = Field(default=0)
     collects: int = Field(default=0)
     shares: int = Field(default=0)
@@ -147,7 +207,7 @@ class PostImportItem(BaseModel):
     content_type: str = "视频"
     cover_url: str = ""
     work_url: str = ""
-    observed_at: str | int | float | None = None
+    observed_at: str | None = None
     transcript: str | None = None
 
     @field_validator("id")
@@ -158,6 +218,11 @@ class PostImportItem(BaseModel):
             raise ValueError("post_id_blank")
         return s
 
+    @field_validator("observed_at", mode="before")
+    @classmethod
+    def _norm_obs(cls, v: Any) -> str | None:
+        return _validate_optional_timestamp(v)
+
 
 class CreatorWithPostsImportItem(BaseModel):
     platform: PlatformType
@@ -165,8 +230,8 @@ class CreatorWithPostsImportItem(BaseModel):
     name: str = ""
     avatar_url: str = ""
     profile_url: str = ""
-    followers: int | None = 0
-    observed_at: str | int | float | None = None
+    followers: int | None = Field(default=None, ge=0)
+    observed_at: str | None = None
     posts: list[PostImportItem] = Field(default_factory=list)
 
     @field_validator("platform_id")
@@ -177,16 +242,30 @@ class CreatorWithPostsImportItem(BaseModel):
             raise ValueError("platform_id_blank")
         return s
 
+    @field_validator("observed_at", mode="before")
+    @classmethod
+    def _norm_obs(cls, v: Any) -> str | None:
+        return _validate_optional_timestamp(v)
+
+    @model_validator(mode="after")
+    def _validate_posts_work_urls(self) -> "CreatorWithPostsImportItem":
+        for p in self.posts:
+            if p.work_url and p.work_url.strip():
+                if not is_valid_platform_work_url(self.platform, p.work_url):
+                    raise ValueError(f"invalid_platform_work_url:{self.platform}:{p.work_url}")
+                p.work_url = p.work_url.strip()
+        return self
+
 
 class FlatWorkSyncItem(BaseModel):
     platform: PlatformType
     platform_id: str = Field(..., min_length=1, max_length=256)
     author_name: str = ""
-    followers: int | None = None
+    followers: int | None = Field(default=None, ge=0)
     id: str = Field(..., min_length=1, max_length=256)
     title: str = ""
-    create_time: int = Field(default=0, ge=0)
-    likes: int = 0
+    create_time: int | None = Field(default=None, ge=0)
+    likes: int | None = Field(default=None)
     comments: int = 0
     collects: int = 0
     shares: int = 0
@@ -194,16 +273,34 @@ class FlatWorkSyncItem(BaseModel):
     content_type: str = "视频"
     cover_url: str = ""
     work_url: str = ""
-    observed_at: str | int | float | None = None
+    observed_at: str | None = None
     transcript: str | None = None
+
+    @field_validator("observed_at", mode="before")
+    @classmethod
+    def _norm_obs(cls, v: Any) -> str | None:
+        return _validate_optional_timestamp(v)
+
+    @model_validator(mode="after")
+    def _validate_work_url(self) -> "FlatWorkSyncItem":
+        if self.work_url and self.work_url.strip():
+            if not is_valid_platform_work_url(self.platform, self.work_url):
+                raise ValueError(f"invalid_platform_work_url:{self.platform}:{self.work_url}")
+            self.work_url = self.work_url.strip()
+        return self
 
 
 class WorksImportPayload(BaseModel):
     batch_id: str | None = None
-    observed_at: str | int | float | None = None
+    observed_at: str | None = None
     is_demo: bool = False
     creators: list[CreatorWithPostsImportItem] = Field(default_factory=list)
     items: list[FlatWorkSyncItem] = Field(default_factory=list)
+
+    @field_validator("observed_at", mode="before")
+    @classmethod
+    def _norm_obs(cls, v: Any) -> str | None:
+        return _validate_optional_timestamp(v)
 
     @model_validator(mode="after")
     def _check_non_empty(self) -> "WorksImportPayload":
@@ -222,6 +319,7 @@ class SyncTranscriptItem(BaseModel):
 
 
 class SyncTranscriptsPayload(BaseModel):
+    batch_id: str | None = None
     items: list[SyncTranscriptItem] = Field(..., min_length=1)
 
 
@@ -381,30 +479,36 @@ class ScanScheduleConfig(BaseModel):
 
 class TiersConfig(BaseModel):
     s_min_followers: int = Field(default=1_000_000, gt=0)
-    s_m_base: float = Field(default=0.04, gt=0.0)
+    s_m_base: float = Field(default=0.04, gt=0.0, le=100.0)
     a_min_followers: int = Field(default=100_000, gt=0)
-    a_m_base: float = Field(default=0.08, gt=0.0)
+    a_m_base: float = Field(default=0.08, gt=0.0, le=100.0)
     b_min_followers: int = Field(default=10_000, gt=0)
-    b_m_base: float = Field(default=0.15, gt=0.0)
-    c_m_base: float = Field(default=0.30, gt=0.0)
+    b_m_base: float = Field(default=0.15, gt=0.0, le=100.0)
+    c_m_base: float = Field(default=0.30, gt=0.0, le=100.0)
 
     @model_validator(mode="after")
     def _check_tier_ordering(self) -> "TiersConfig":
+        for fval in (self.s_m_base, self.a_m_base, self.b_m_base, self.c_m_base):
+            if not math.isfinite(fval):
+                raise ValueError("non_finite_m_base")
         if not (self.s_min_followers > self.a_min_followers > self.b_min_followers > 0):
             raise ValueError("tier_followers_must_be_strictly_descending")
         return self
 
 
 class GradeLadderConfig(BaseModel):
-    t3_r: float = Field(default=8.0, gt=0.0)
-    t3_m_mult: float = Field(default=3.0, gt=0.0)
-    t2_r: float = Field(default=4.0, gt=0.0)
-    t2_m_mult: float = Field(default=1.5, gt=0.0)
-    t1_r: float = Field(default=2.0, gt=0.0)
-    t1_m_mult: float = Field(default=1.0, gt=0.0)
+    t3_r: float = Field(default=8.0, gt=0.0, le=100_000.0)
+    t3_m_mult: float = Field(default=3.0, gt=0.0, le=100_000.0)
+    t2_r: float = Field(default=4.0, gt=0.0, le=100_000.0)
+    t2_m_mult: float = Field(default=1.5, gt=0.0, le=100_000.0)
+    t1_r: float = Field(default=2.0, gt=0.0, le=100_000.0)
+    t1_m_mult: float = Field(default=1.0, gt=0.0, le=100_000.0)
 
     @model_validator(mode="after")
     def _check_ladder_ordering(self) -> "GradeLadderConfig":
+        for fval in (self.t3_r, self.t3_m_mult, self.t2_r, self.t2_m_mult, self.t1_r, self.t1_m_mult):
+            if not math.isfinite(fval):
+                raise ValueError("non_finite_grade_ladder_value")
         if not (self.t3_r > self.t2_r > self.t1_r > 0):
             raise ValueError("grade_r_thresholds_must_satisfy_T3>T2>T1>0")
         if not (self.t3_m_mult > self.t2_m_mult > self.t1_m_mult > 0):
@@ -423,44 +527,75 @@ class PricingConfirmedFor(BaseModel):
     base_url: str
     model: str
     pricing_mode: Literal["token", "fixed"]
+    target_fingerprint: str | None = None
+
+    @field_validator("base_url")
+    @classmethod
+    def _clean_confirmed_url(cls, v: str) -> str:
+        return validate_credential_free_endpoint_url(v)
 
 
 class L1SettingsConfig(BaseModel):
     daily_budget_usd: str = "0.50"
     daily_max_count: int = Field(default=100, ge=1, le=100_000)
     base_url: str = "https://api.deepseek.com/v1"
-    model: str = "deepseek-flash"
+    model: str = Field(default="deepseek-flash", min_length=1, max_length=200)
     pricing_mode: Literal["token", "fixed"] = "token"
     price_in_per_1m: str | None = "0.30"
     price_out_per_1m: str | None = "1.20"
     fixed_call_cost_usd: str | None = None
-    max_output_tokens: int = Field(default=512, ge=64, le=4096)
+    # [P1-03] Strictly enforce approved production ceiling max_output_tokens <= 512!
+    max_output_tokens: int = Field(default=512, ge=1, le=L1_APPROVED_MAX_OUTPUT_TOKENS)
+    # Note ([P0-01]): `confirm_active_pricing` is ONLY accepted when explicitly True on intentional pricing setup,
+    # NEVER auto-sent by ordinary UI settings saves; dedicated `/api/v1/settings/l1/confirm-pricing` is preferred.
     confirm_active_pricing: bool = False
     pricing_confirmed_for: PricingConfirmedFor | None = None
+
+    @field_validator("base_url")
+    @classmethod
+    def _validate_base_url(cls, v: str) -> str:
+        return validate_credential_free_endpoint_url(v)
 
     @field_validator("daily_budget_usd")
     @classmethod
     def _validate_non_negative_budget(cls, v: str) -> str:
-        try:
-            d = Decimal(str(v))
-        except InvalidOperation as exc:
-            raise ValueError("invalid_decimal_budget") from exc
-        if d < 0:
-            raise ValueError("daily_budget_usd_must_be_non_negative")
-        return str(v)
+        return _validate_finite_decimal_str(
+            v, allow_zero=True, max_val=MAX_COMPUTABLE_BUDGET_USD, field_name="daily_budget_usd"
+        )
 
     @field_validator("price_in_per_1m", "price_out_per_1m", "fixed_call_cost_usd")
     @classmethod
     def _validate_optional_price(cls, v: str | None) -> str | None:
         if v is None or str(v).strip() == "":
             return None
-        try:
-            d = Decimal(str(v))
-        except InvalidOperation as exc:
-            raise ValueError("invalid_decimal_price") from exc
-        if d < 0:
-            raise ValueError("price_cannot_be_negative")
-        return str(v)
+        return _validate_finite_decimal_str(
+            str(v), allow_zero=True, max_val=MAX_COMPUTABLE_PRICE_USD, field_name="l1_price"
+        )
+
+
+class L1ConfirmPricingPayload(BaseModel):
+    """[P0-01] Dedicated standalone confirmation payload after user inspects effective target & exact rates."""
+
+    base_url: str
+    model: str = Field(..., min_length=1, max_length=200)
+    pricing_mode: Literal["token", "fixed"]
+    price_in_per_1m: str | None = None
+    price_out_per_1m: str | None = None
+    fixed_call_cost_usd: str | None = None
+
+    @field_validator("base_url")
+    @classmethod
+    def _clean_url(cls, v: str) -> str:
+        return validate_credential_free_endpoint_url(v)
+
+    @field_validator("price_in_per_1m", "price_out_per_1m", "fixed_call_cost_usd")
+    @classmethod
+    def _validate_pos_price(cls, v: str | None) -> str | None:
+        if v is None or str(v).strip() == "":
+            return None
+        return _validate_finite_decimal_str(
+            str(v), allow_zero=False, max_val=MAX_COMPUTABLE_PRICE_USD, field_name="confirmed_price"
+        )
 
 
 class L2SettingsConfig(BaseModel):

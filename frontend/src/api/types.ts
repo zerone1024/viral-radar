@@ -17,6 +17,7 @@ export interface WorkItem {
   cover_url?: string
   cover_proxy_url: string
   work_url: string
+  work_url_safe?: boolean
   likes: number
   comments: number
   collects: number
@@ -52,6 +53,7 @@ export interface DashboardResponse {
     latest_scan: Record<string, any> | null
     l1_quota_exhausted: boolean
     l1_restore_hold: boolean
+    l1_ledger_corrupted?: boolean
     l1_today_committed_usd: string
     l1_daily_budget_usd: string
   }
@@ -288,8 +290,14 @@ export interface SettingsViewResponse {
   }
   effective_l1_target: {
     base_url: string
+    base_url_overridden_by_env?: boolean
     model: string
-    pricing_mode: string
+    model_overridden_by_env?: boolean
+    pricing_mode: 'token' | 'fixed' | string
+    price_in_per_1m?: string | null
+    price_out_per_1m?: string | null
+    fixed_call_cost_usd?: string | null
+    max_output_tokens?: number
     pricing_confirmed: boolean
   }
   l1_today_ledger: {
@@ -302,6 +310,8 @@ export interface SettingsViewResponse {
     in_flight_count: number
     daily_max_count: number
     reconciliation_hold: boolean
+    ledger_corrupted?: boolean
+    ledger_corruption_reason?: string | null
     usage_contract_violated: boolean
     calls_count: number
   }

@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import os
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping
+
+from app.core.url_safety import extract_secrets_from_url, is_real_configured_endpoint_url
 
 
 SENSITIVE_ENV_KEYS: tuple[str, ...] = (
@@ -18,6 +21,15 @@ SENSITIVE_ENV_KEYS: tuple[str, ...] = (
     "OPENAI_API_KEY",
     "BASIC_AUTH_PASS",
     "BASIC_AUTH_HASH",
+)
+
+URL_ENV_KEYS: tuple[str, ...] = (
+    "TIKHUB_BASE_URL",
+    "L1_BASE_URL",
+    "QUSHUIYIN_API_URL",
+    "DASHSCOPE_BASE_URL",
+    "WHISPER_BASE_URL",
+    "L2_LLM_BASE_URL",
 )
 
 
@@ -51,10 +63,10 @@ class AppConfig:
     l1_base_url_env: str = ""
     l1_model_env: str = ""
 
-    # Transcript channel (auto | mock | live)
+    # Transcript channel (auto | mock | live) — [P1-09] qushuiyin_api_url defaults to "" (never placeholder .example!)
     transcript_mode: str = "auto"
     qushuiyin_api_key: str = ""
-    qushuiyin_api_url: str = "https://api.qushuiyin.example/v1/parse"
+    qushuiyin_api_url: str = ""
     dashscope_api_key: str = ""
     dashscope_base_url: str = "https://dashscope.aliyuncs.com/api/v1"
     ytdlp_bin: str = "yt-dlp"
@@ -104,7 +116,7 @@ class AppConfig:
             l1_model_env=(e.get("L1_MODEL", "") or "").strip(),
             transcript_mode=transcript_mode,
             qushuiyin_api_key=(e.get("QUSHUIYIN_API_KEY", "") or "").strip(),
-            qushuiyin_api_url=(e.get("QUSHUIYIN_API_URL", "https://api.qushuiyin.example/v1/parse") or "").strip(),
+            qushuiyin_api_url=(e.get("QUSHUIYIN_API_URL", "") or "").strip(),
             dashscope_api_key=(e.get("DASHSCOPE_API_KEY", "") or "").strip(),
             dashscope_base_url=(e.get("DASHSCOPE_BASE_URL", "https://dashscope.aliyuncs.com/api/v1") or "").strip().rstrip("/"),
             ytdlp_bin=(e.get("YTDLP_BIN", "yt-dlp") or "yt-dlp").strip(),
@@ -135,6 +147,33 @@ class AppConfig:
     def effective_l1_api_key(self) -> str:
         return self.deepseek_api_key or self.llm_api_key
 
+    def is_qushuiyin_url_ready(self) -> bool:
+        return is_real_configured_endpoint_url(self.qushuiyin_api_url)
+
+    def check_douyin_xhs_asr_readiness(self) -> tuple[bool, list[str]]:
+        """[P1-09] Require non-placeholder QUSHUIYIN_API_URL + QUSHUIYIN_API_KEY + DASHSCOPE_API_KEY."""
+        missing: list[str] = []
+        if not self.qushuiyin_api_key:
+            missing.append("QUSHUIYIN_API_KEY")
+        if not self.is_qushuiyin_url_ready():
+            missing.append("QUSHUIYIN_API_URL")
+        if not self.dashscope_api_key:
+            missing.append("DASHSCOPE_API_KEY")
+        return len(missing) == 0, missing
+
+    def check_youtube_asr_readiness(self) -> tuple[bool, str]:
+        has_ytdlp = bool(shutil.which(self.ytdlp_bin))
+        has_whisper = bool(self.whisper_api_key) or (
+            bool(self.whisper_cli_bin) and bool(shutil.which(self.whisper_cli_bin))
+        )
+        if not has_ytdlp and not has_whisper:
+            return False, "missing_ytdlp_and_whisper"
+        if not has_ytdlp:
+            return False, "missing_ytdlp"
+        if not has_whisper:
+            return False, "missing_whisper_api_key_or_cli"
+        return True, ""
+
     def effective_collector_driver(self) -> str:
         if self.collector_mode == "mock":
             return "mock"
@@ -163,11 +202,24 @@ class AppConfig:
             self.basic_auth_pass,
             self.basic_auth_hash,
         ]
-        # Also pick up any current os.environ values for SENSITIVE_ENV_KEYS
+        # Extract any credentials embedded in URL fields or URL env vars ([P0-11])
+        for url_val in (
+            self.tikhub_base_url,
+            self.l1_base_url_env,
+            self.qushuiyin_api_url,
+            self.dashscope_base_url,
+            self.whisper_base_url,
+        ):
+            candidates.extend(extract_secrets_from_url(url_val))
+
         for k in SENSITIVE_ENV_KEYS:
             v = os.environ.get(k, "").strip()
             if v:
                 candidates.append(v)
-        # Sort longest first so partial substrings do not leave prefix/suffix leaks
+        for uk in URL_ENV_KEYS:
+            uv = os.environ.get(uk, "").strip()
+            if uv:
+                candidates.extend(extract_secrets_from_url(uv))
+
         uniq = sorted({v for v in candidates if v and len(v) >= 4}, key=len, reverse=True)
         return uniq

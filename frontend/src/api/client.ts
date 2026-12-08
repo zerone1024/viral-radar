@@ -224,6 +224,19 @@ export const apiClient = {
       body: JSON.stringify(payload),
     }),
 
+  confirmL1Pricing: (payload: {
+    base_url: string
+    model: string
+    pricing_mode: 'token' | 'fixed'
+    price_in_per_1m?: string | null
+    price_out_per_1m?: string | null
+    fixed_call_cost_usd?: string | null
+  }) =>
+    requestJson<SettingsViewResponse>('/api/v1/settings/l1/confirm-pricing', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   loadDemoData: () =>
     requestJson<Record<string, any>>('/api/v1/settings/demo/load', { method: 'POST' }),
 

@@ -1,21 +1,36 @@
 from __future__ import annotations
 
-from typing import Any, Callable
+import json
 import time
+from typing import Any, Callable
+from urllib.parse import urlparse
 
 import httpx
 
-from app.core.safe_media import MAX_MEDIA_STREAM_BYTES, SafeMediaError, SafeMediaFetcher, validate_platform_work_url
+from app.core.safe_media import (
+    MAX_MEDIA_STREAM_BYTES,
+    MAX_TRANSCRIPT_RESULT_BYTES,
+    MAX_VENDOR_UPLOAD_RESP_BYTES,
+    MediaTimeoutError,
+    MediaTooLargeError,
+    SSRFBlockedError,
+    SafeMediaError,
+    SafeMediaFetcher,
+    validate_platform_work_url,
+)
+from app.core.url_safety import is_real_configured_endpoint_url
 from app.transcripts.base import TranscriptExtractionError, TranscriptExtractionResult
+
+DEFAULT_DASHSCOPE_VENDOR_SUFFIXES: tuple[str, ...] = ("aliyuncs.com",)
 
 
 class QushuiyinParaformerExtractor:
     """Real Douyin/XHS video transcript extractor:
     1. Validate work_url against platform public domain whitelist;
-    2. Call Qushuiyin watermark-removal API to resolve media stream URL;
+    2. Call configured Qushuiyin watermark-removal JSON API (`POST {url, platform}` -> `{data: {audio_url|video_url|media_url}}`);
     3. Download media stream safely via SafeMediaFetcher (per-hop SSRF IP verification + stream byte cap);
-    4. Upload temporary object via DashScope /uploads policy (or direct transcription task submission with
-       X-DashScope-OssResourceResolve: enable) and poll Paraformer-v2 transcription result.
+    4. Validate vendor-returned OSS `upload_host` and `transcription_url` via SafeMediaFetcher
+       (`https://` + allowed vendor domain suffix + public IP pinning + total deadline + response byte caps) ([P1-05]).
     """
 
     def __init__(
@@ -29,6 +44,9 @@ class QushuiyinParaformerExtractor:
         poll_interval_sec: float = 1.0,
         max_polls: int = 30,
         sleep_fn: Callable[[float], None] = time.sleep,
+        allowed_vendor_domain_suffixes: tuple[str, ...] | None = None,
+        max_transcript_result_bytes: int = MAX_TRANSCRIPT_RESULT_BYTES,
+        vendor_deadline_sec: float = 20.0,
     ) -> None:
         self._qsy_key = (qushuiyin_api_key or "").strip()
         self._qsy_url = (qushuiyin_api_url or "").strip()
@@ -39,6 +57,59 @@ class QushuiyinParaformerExtractor:
         self._poll_interval = poll_interval_sec
         self._max_polls = max_polls
         self._sleep = sleep_fn
+        self._max_result_bytes = max(1024, int(max_transcript_result_bytes))
+        self._vendor_deadline_sec = max(0.2, float(vendor_deadline_sec))
+
+        if allowed_vendor_domain_suffixes is not None:
+            self._vendor_suffixes = tuple(allowed_vendor_domain_suffixes)
+        else:
+            suffixes = list(DEFAULT_DASHSCOPE_VENDOR_SUFFIXES)
+            ds_host = (urlparse(self._ds_base).hostname or "").lower().rstrip(".")
+            if ds_host and ds_host != "localhost" and not ds_host.endswith(".localhost"):
+                if not any(ds_host == s or ds_host.endswith("." + s) for s in suffixes):
+                    suffixes.append(ds_host)
+            self._vendor_suffixes = tuple(suffixes)
+
+    def _stream_via_injected_transport(
+        self,
+        client: httpx.Client,
+        method: str,
+        url: str,
+        *,
+        max_bytes: int,
+        deadline: float,
+        accepted_statuses: tuple[int, ...],
+        data: dict[str, Any] | None = None,
+        files: dict[str, Any] | None = None,
+    ) -> bytes:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise MediaTimeoutError("total_deadline_exceeded")
+        with client.stream(
+            method,
+            url,
+            data=data,
+            files=files,
+            follow_redirects=False,
+            timeout=rem,
+        ) as resp:
+            if resp.status_code in (301, 302, 303, 307, 308):
+                raise SSRFBlockedError(f"vendor_redirect_forbidden:{resp.status_code}")
+            if resp.status_code not in accepted_statuses:
+                raise SafeMediaError(f"vendor_http_status:{resp.status_code}")
+            cl_raw = resp.headers.get("content-length")
+            if cl_raw and cl_raw.isdigit() and int(cl_raw) > max_bytes:
+                raise MediaTooLargeError(f"content_length_exceeded:{cl_raw}>{max_bytes}")
+            buf = bytearray()
+            for chunk in resp.iter_bytes(chunk_size=16384):
+                if time.monotonic() > deadline:
+                    raise MediaTimeoutError("stream_deadline_exceeded")
+                if not chunk:
+                    continue
+                if len(buf) + len(chunk) > max_bytes:
+                    raise MediaTooLargeError(f"stream_bytes_exceeded:{max_bytes}")
+                buf.extend(chunk)
+            return bytes(buf)
 
     def extract(self, platform: str, work_url: str, title: str = "") -> TranscriptExtractionResult:
         # Step 1: Strict platform domain whitelist gate BEFORE touching any upstream API
@@ -46,6 +117,8 @@ class QushuiyinParaformerExtractor:
 
         if not self._qsy_key or not self._ds_key:
             raise TranscriptExtractionError("qushuiyin_or_dashscope_key_unconfigured")
+        if not self._qsy_url or (self._transport is None and not is_real_configured_endpoint_url(self._qsy_url)):
+            raise TranscriptExtractionError("qushuiyin_api_url_unconfigured")
 
         with httpx.Client(transport=self._transport, timeout=25.0) as client:
             # Step 2: Resolve stream URL from Qushuiyin API
@@ -102,13 +175,43 @@ class QushuiyinParaformerExtractor:
                 "key": oss_key,
                 "success_action_status": "200",
             }
-            up_resp = client.post(
-                upload_host,
-                data=form_fields,
-                files={"file": ("media.mp4", media_bytes, content_type or "video/mp4")},
-            )
-            if up_resp.status_code not in (200, 201, 204):
-                raise TranscriptExtractionError(f"dashscope_oss_upload_http_{up_resp.status_code}")
+            files_payload = {"file": ("media.mp4", media_bytes, content_type or "video/mp4")}
+
+            # [P1-05]: Enforce HTTPS + vendor domain allowlist + public IP pinning + response byte cap on OSS upload
+            try:
+                up_deadline = time.monotonic() + self._vendor_deadline_sec
+                if self._transport is None:
+                    encoded_req = httpx.Request("POST", upload_host, data=form_fields, files=files_payload)
+                    body_bytes = encoded_req.read()
+                    self._media_fetcher.request_vendor_https(
+                        "POST",
+                        upload_host,
+                        allowed_domain_suffixes=self._vendor_suffixes,
+                        headers=list(encoded_req.headers.raw),
+                        content=body_bytes,
+                        max_response_bytes=MAX_VENDOR_UPLOAD_RESP_BYTES,
+                        total_deadline_sec=self._vendor_deadline_sec,
+                        accepted_statuses=(200, 201, 204),
+                    )
+                else:
+                    self._media_fetcher.validate_vendor_https_target(
+                        upload_host,
+                        allowed_domain_suffixes=self._vendor_suffixes,
+                        deadline=up_deadline,
+                    )
+                    self._stream_via_injected_transport(
+                        client,
+                        "POST",
+                        upload_host,
+                        max_bytes=MAX_VENDOR_UPLOAD_RESP_BYTES,
+                        deadline=up_deadline,
+                        accepted_statuses=(200, 201, 204),
+                        data=form_fields,
+                        files=files_payload,
+                    )
+            except SafeMediaError as exc:
+                raise TranscriptExtractionError(f"dashscope_oss_upload_blocked:{exc}") from exc
+
             oss_url = f"oss://{oss_key}"
 
             # Step 4b: Submit async Paraformer-v2 task with X-DashScope-OssResourceResolve: enable
@@ -165,10 +268,40 @@ class QushuiyinParaformerExtractor:
             if not transcription_url:
                 raise TranscriptExtractionError("dashscope_empty_transcription_url")
 
-            tr_resp = client.get(transcription_url)
-            if tr_resp.status_code != 200:
-                raise TranscriptExtractionError(f"dashscope_result_http_{tr_resp.status_code}")
-            tr_json: dict[str, Any] = tr_resp.json()
+            # [P1-05]: Enforce HTTPS + vendor domain allowlist + public IP pinning + streaming byte cap on transcription_url
+            try:
+                res_deadline = time.monotonic() + self._vendor_deadline_sec
+                if self._transport is None:
+                    _st, tr_raw_bytes, _ct = self._media_fetcher.request_vendor_https(
+                        "GET",
+                        transcription_url,
+                        allowed_domain_suffixes=self._vendor_suffixes,
+                        headers=[(b"Accept", b"application/json")],
+                        max_response_bytes=self._max_result_bytes,
+                        total_deadline_sec=self._vendor_deadline_sec,
+                        accepted_statuses=(200,),
+                    )
+                else:
+                    self._media_fetcher.validate_vendor_https_target(
+                        transcription_url,
+                        allowed_domain_suffixes=self._vendor_suffixes,
+                        deadline=res_deadline,
+                    )
+                    tr_raw_bytes = self._stream_via_injected_transport(
+                        client,
+                        "GET",
+                        transcription_url,
+                        max_bytes=self._max_result_bytes,
+                        deadline=res_deadline,
+                        accepted_statuses=(200,),
+                    )
+            except SafeMediaError as exc:
+                raise TranscriptExtractionError(f"dashscope_result_url_blocked:{exc}") from exc
+
+            try:
+                tr_json: dict[str, Any] = json.loads(tr_raw_bytes.decode("utf-8"))
+            except Exception as exc:
+                raise TranscriptExtractionError("dashscope_result_invalid_json") from exc
             transcripts_arr = tr_json.get("transcripts") or []
             segments: list[str] = []
             for tr in transcripts_arr:

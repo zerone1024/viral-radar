@@ -1,29 +1,39 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_CEILING, localcontext
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, localcontext
 import json
 from typing import Any, Callable
 import uuid
 
 from app.analyzers.l1_mock import L1RawCallResponse, MockL1Analyzer, build_l1_messages
 from app.analyzers.l1_openai import L1UpstreamError, OpenAICompatibleL1Client
-from app.core.clock import Clock
+from app.core.clock import Clock, format_shanghai_iso
 from app.core.config import AppConfig
 from app.core.redaction import SecretRedactor
 from app.db.sqlite import SQLiteCoordinator
-from app.schemas.api import L1ResultSchema, try_parse_6_field_l1_json
+from app.schemas.api import (
+    L1_APPROVED_MAX_OUTPUT_TOKENS,
+    L1ResultSchema,
+    MAX_COMPUTABLE_BUDGET_USD,
+    MAX_COMPUTABLE_PRICE_USD,
+    try_parse_6_field_l1_json,
+)
 from app.services.ingestion_service import enqueue_or_promote_manual_task_in_tx
-from app.services.recovery_service import load_or_init_l1_ledger_in_conn, save_l1_ledger_in_conn
+from app.services.recovery_service import (
+    LedgerCorruptedError,
+    load_or_init_l1_ledger_in_conn,
+    save_l1_ledger_in_conn,
+)
 from app.services.settings_service import SettingsService, load_system_config_in_conn
 
 PICO_PER_USD = Decimal("1000000000000")  # 10^12 pico-USD = $1.00
 CHATML_FRAME_OVERHEAD_TOKENS = 64
-L1_MAX_OUTPUT_TOKENS = 512
+L1_MAX_OUTPUT_TOKENS = L1_APPROVED_MAX_OUTPUT_TOKENS
 
 
 class PricingUnconfiguredError(RuntimeError):
-    """Raised when active L1 target (base_url, model, pricing_mode) lacks confirmed valid positive pricing."""
+    """Raised when active L1 target lacks confirmed valid finite positive pricing or exceeds approved token bounds."""
 
 
 class RestoreHoldActiveError(RuntimeError):
@@ -34,10 +44,18 @@ class QuotaExhaustedError(RuntimeError):
     """Raised when today's L1 dollar budget or daily completion count cap has been reached."""
 
 
-def usd_to_pico_ceiling(val: str | int | float | Decimal) -> int:
+def usd_to_pico_ceiling(val: str | int | float | Decimal, *, max_allowed: Decimal | None = None) -> int:
+    try:
+        d = Decimal(str(val))
+    except (InvalidOperation, ValueError) as exc:
+        raise PricingUnconfiguredError("invalid_decimal_usd_config") from exc
+    if not d.is_finite() or d < 0:
+        raise PricingUnconfiguredError("non_finite_or_negative_usd_config")
+    if max_allowed is not None and d > max_allowed:
+        raise PricingUnconfiguredError("usd_config_exceeds_computable_ceiling")
     with localcontext() as ctx:
         ctx.prec = 38
-        return int((Decimal(str(val)) * PICO_PER_USD).to_integral_value(rounding=ROUND_CEILING))
+        return int((d * PICO_PER_USD).to_integral_value(rounding=ROUND_CEILING))
 
 
 def pico_to_exact_usd_str(pico: int) -> str:
@@ -66,47 +84,69 @@ def sum_total_committed_pico(ledger: dict[str, Any]) -> int:
 
 def is_pricing_confirmed_for_active_target(pricing_snap: dict[str, Any]) -> bool:
     confirmed = pricing_snap.get("pricing_confirmed_for") or {}
+    fp_ok = True
+    if pricing_snap.get("target_fingerprint") and confirmed.get("target_fingerprint"):
+        fp_ok = confirmed.get("target_fingerprint") == pricing_snap.get("target_fingerprint")
     return (
         bool(pricing_snap.get("base_url"))
         and bool(pricing_snap.get("model"))
         and confirmed.get("base_url") == pricing_snap.get("base_url")
+        and fp_ok
         and confirmed.get("model") == pricing_snap.get("model")
         and confirmed.get("pricing_mode") == pricing_snap.get("pricing_mode")
     )
 
 
 def compute_reserved_max_cost_pico(messages: list[dict[str, str]], pricing_snap: dict[str, Any]) -> int:
-    """Compute strict worst-case upper bound in pico-USD (1 UTF-8 byte = 1 token + 64 frame overhead + max_output_tokens).
-    Mandatory first-line check across BOTH `token` and `fixed` pricing modes ([P0-3]).
+    """Compute strict worst-case upper bound in pico-USD.
+    Enforces target pricing confirmation, finite positive prices, and approved production ceiling max_output_tokens <= 512 ([P1-03]).
     """
     if not is_pricing_confirmed_for_active_target(pricing_snap):
         raise PricingUnconfiguredError("l1_pricing_unconfigured")
 
+    raw_max_out = pricing_snap.get("max_output_tokens")
+    if raw_max_out is None:
+        max_out_tokens = L1_MAX_OUTPUT_TOKENS
+    else:
+        if isinstance(raw_max_out, bool) or not isinstance(raw_max_out, int):
+            raise PricingUnconfiguredError("l1_invalid_max_output_tokens")
+        max_out_tokens = int(raw_max_out)
+    if max_out_tokens < 1 or max_out_tokens > L1_MAX_OUTPUT_TOKENS:
+        raise PricingUnconfiguredError("l1_max_output_tokens_exceeds_approved_512_ceiling")
+
     mode = pricing_snap.get("pricing_mode")
     if mode == "fixed":
         fixed = pricing_snap.get("fixed_call_cost_usd")
-        if fixed is None or str(fixed).strip() == "" or Decimal(str(fixed)) <= 0:
+        if fixed is None or str(fixed).strip() == "":
             raise PricingUnconfiguredError("l1_pricing_unconfigured")
-        return usd_to_pico_ceiling(fixed)
+        pico = usd_to_pico_ceiling(fixed, max_allowed=MAX_COMPUTABLE_PRICE_USD)
+        if pico <= 0:
+            raise PricingUnconfiguredError("l1_pricing_unconfigured")
+        return pico
 
     if mode == "token":
         p_in_raw = pricing_snap.get("price_in_per_1m")
         p_out_raw = pricing_snap.get("price_out_per_1m")
+        if p_in_raw is None or p_out_raw is None or str(p_in_raw).strip() == "" or str(p_out_raw).strip() == "":
+            raise PricingUnconfiguredError("l1_pricing_unconfigured")
+        try:
+            p_in = Decimal(str(p_in_raw))
+            p_out = Decimal(str(p_out_raw))
+        except (InvalidOperation, ValueError) as exc:
+            raise PricingUnconfiguredError("l1_pricing_unconfigured") from exc
         if (
-            p_in_raw is None
-            or p_out_raw is None
-            or str(p_in_raw).strip() == ""
-            or str(p_out_raw).strip() == ""
-            or Decimal(str(p_in_raw)) <= 0
-            or Decimal(str(p_out_raw)) <= 0
+            not p_in.is_finite()
+            or not p_out.is_finite()
+            or p_in <= 0
+            or p_out <= 0
+            or p_in > MAX_COMPUTABLE_PRICE_USD
+            or p_out > MAX_COMPUTABLE_PRICE_USD
         ):
             raise PricingUnconfiguredError("l1_pricing_unconfigured")
-        p_in = Decimal(str(p_in_raw))
-        p_out = Decimal(str(p_out_raw))
+
         max_in_tokens = (
             sum(len((m.get("content") or "").encode("utf-8")) for m in messages) + CHATML_FRAME_OVERHEAD_TOKENS
         )
-        max_out_tokens = int(pricing_snap.get("max_output_tokens") or L1_MAX_OUTPUT_TOKENS)
         with localcontext() as ctx:
             ctx.prec = 38
             usd = (Decimal(max_in_tokens) * p_in + Decimal(max_out_tokens) * p_out) / Decimal(1_000_000)
@@ -119,9 +159,7 @@ def compute_settled_cost_pico_for_call(
     call_rec: dict[str, Any],
     resp: L1RawCallResponse | None,
 ) -> tuple[int, bool]:
-    """Compute exact settled pico-USD using the call's frozen pricing_snapshot.
-    Returns (settled_pico, contract_violated).
-    """
+    """Compute exact settled pico-USD using the call's frozen pricing_snapshot."""
     reserved_pico = int(call_rec["reserved_max_cost_pico_usd"])
     snap = call_rec.get("pricing_snapshot") or {}
     mode = snap.get("pricing_mode")
@@ -130,7 +168,6 @@ def compute_settled_cost_pico_for_call(
         return reserved_pico, False
 
     if resp is None or not resp.has_valid_usage or resp.prompt_tokens is None or resp.completion_tokens is None:
-        # Missing usage or HTTP timeout/5xx -> settle full reserved ceiling
         return reserved_pico, False
 
     p_in = Decimal(str(snap["price_in_per_1m"]))
@@ -142,9 +179,19 @@ def compute_settled_cost_pico_for_call(
         actual_pico = int((actual_usd * PICO_PER_USD).to_integral_value(rounding=ROUND_CEILING))
 
     if actual_pico > reserved_pico:
-        # Gateway violated max_tokens contract -> record true higher cost and trip circuit breaker
         return actual_pico, True
     return actual_pico, False
+
+
+def _unblock_previous_day_tasks_in_conn(conn, today: str, now_iso: str) -> int:
+    cur = conn.execute(
+        "UPDATE analysis_queue SET blocked_reason = NULL, blocked_date = NULL, updated_at = ? "
+        "WHERE task_type = 'L1' AND status = 'pending' "
+        "  AND blocked_reason IN ('l1_quota_exhausted', 'l1_restore_hold', 'l1_usage_contract_violated', 'l1_ledger_corrupted') "
+        "  AND blocked_date IS NOT NULL AND blocked_date < ?",
+        (now_iso, today),
+    )
+    return cur.rowcount if cur.rowcount > 0 else 0
 
 
 @dataclass
@@ -159,12 +206,13 @@ class StageAResult:
     messages: list[dict[str, str]] | None = None
     work_context: dict[str, Any] | None = None
     pricing_snapshot: dict[str, Any] | None = None
+    connection_base_url: str | None = None
     block_reason: str | None = None
 
 
 class L1Service:
-    """L1 fast review pipeline with write-ahead SQLite reservation, [P0-3] restore-day hold,
-    [P1-1] cross-midnight idempotent settlement, and strict 6-field JSON validation + 2 retries.
+    """L1 fast review pipeline with write-ahead SQLite reservation, [P0-02] post-lock Shanghai clock snapshot,
+    [P0-12] corrupted ledger fail-closed protection, [P0-3] restore-day hold, and [P1-1] cross-midnight idempotent settlement.
     """
 
     def __init__(
@@ -185,20 +233,41 @@ class L1Service:
         self._live_client_factory = live_client_factory or self._default_live_client_factory
 
     def _default_live_client_factory(self, pricing_snap: dict[str, Any]) -> OpenAICompatibleL1Client:
+        conn_url = pricing_snap.get("_connection_base_url") or self._settings.resolve_effective_l1_connection_url()
         return OpenAICompatibleL1Client(
             api_key=self._config.effective_l1_api_key,
-            base_url=str(pricing_snap["base_url"]),
+            base_url=str(conn_url),
         )
 
-    def get_today_ledger_summary(self) -> dict[str, Any]:
-        today = self._clock.today_shanghai_str()
+    def get_today_ledger_summary(self, date_override: str | None = None) -> dict[str, Any]:
         with self._db.read_connection() as conn:
+            today = date_override or self._clock.today_shanghai_str()
             sys_cfg = load_system_config_in_conn(conn)
-            ledger = load_or_init_l1_ledger_in_conn(conn, today)
             in_flight = conn.execute(
                 "SELECT COUNT(*) AS cnt FROM analysis_queue WHERE task_type = 'L1' AND status = 'processing'"
             ).fetchone()
             in_flight_cnt = int(in_flight["cnt"]) if in_flight else 0
+
+            try:
+                ledger = load_or_init_l1_ledger_in_conn(conn, today)
+            except LedgerCorruptedError as exc:
+                # [P0-12] Expose visible corruption alert without modifying raw DB record
+                return {
+                    "date": today,
+                    "daily_budget_usd": str(sys_cfg["l1"]["daily_budget_usd"]),
+                    "total_committed_usd": str(sys_cfg["l1"]["daily_budget_usd"]),
+                    "local_calls_usd": "0.000000000000",
+                    "reconciled_gap_usd": "0.000000000000",
+                    "completed_count": int(sys_cfg["l1"]["daily_max_count"]),
+                    "in_flight_count": in_flight_cnt,
+                    "daily_max_count": int(sys_cfg["l1"]["daily_max_count"]),
+                    "reconciliation_hold": False,
+                    "usage_contract_violated": False,
+                    "ledger_corrupted": True,
+                    "ledger_error": self._redactor.redact_text(str(exc)),
+                    "calls_count": 0,
+                }
+
             total_pico = sum_total_committed_pico(ledger)
             return {
                 "date": today,
@@ -211,29 +280,27 @@ class L1Service:
                 "daily_max_count": int(sys_cfg["l1"]["daily_max_count"]),
                 "reconciliation_hold": bool(ledger.get("reconciliation_hold")),
                 "usage_contract_violated": bool(ledger.get("usage_contract_violated")),
+                "ledger_corrupted": False,
+                "ledger_error": None,
                 "calls_count": len(ledger.get("calls", [])),
             }
 
     def unblock_new_day_tasks(self) -> int:
-        """Clear yesterday's quota/restore-hold blocks when Shanghai clock enters a new day."""
-        today = self._clock.today_shanghai_str()
-        now_iso = self._clock.now_shanghai_iso()
         with self._db.write_transaction() as conn:
-            cur = conn.execute(
-                "UPDATE analysis_queue SET blocked_reason = NULL, blocked_date = NULL, updated_at = ? "
-                "WHERE task_type = 'L1' AND status = 'pending' "
-                "  AND blocked_reason IN ('l1_quota_exhausted', 'l1_restore_hold', 'l1_usage_contract_violated') "
-                "  AND blocked_date IS NOT NULL AND blocked_date < ?",
-                (now_iso, today),
+            now_dt = self._clock.now_shanghai()
+            return _unblock_previous_day_tasks_in_conn(
+                conn,
+                now_dt.strftime("%Y-%m-%d"),
+                format_shanghai_iso(now_dt),
             )
-            return cur.rowcount if cur.rowcount > 0 else 0
 
     def trigger_manual_l1(self, work_id: int) -> dict[str, Any]:
-        """Manual L1 trigger/rerun from Work Detail:
-        Checks immediate readiness/quota (committing blocked_reason on block) and raises 503 / 429 when blocked.
-        """
-        today = self._clock.today_shanghai_str()
+        """Manual L1 trigger/rerun from Work Detail (samples Shanghai clock strictly AFTER acquiring write lock)."""
         with self._db.write_transaction() as conn:
+            now_dt = self._clock.now_shanghai()
+            now_iso = format_shanghai_iso(now_dt)
+            today = now_dt.strftime("%Y-%m-%d")
+
             wrow = conn.execute("SELECT * FROM works WHERE id = ?", (work_id,)).fetchone()
             if not wrow:
                 raise KeyError(f"work_not_found:{work_id}")
@@ -244,15 +311,24 @@ class L1Service:
                 task_type="L1",
                 priority_grade=str(wrow["grade"]),
                 work_create_time=int(wrow["create_time"]),
+                now_iso_override=now_iso,
             )
             queue_id = int(qinfo["queue_id"])
 
-            # Pre-validate active gates so manual trigger gives immediate 503 / 429 feedback and commits block state
             sys_cfg = load_system_config_in_conn(conn)
-            ledger = load_or_init_l1_ledger_in_conn(conn, today)
             driver = self._config.effective_l1_driver()
             is_paid = driver == "openai"
-            now_iso = self._clock.now_shanghai_iso()
+
+            try:
+                ledger = load_or_init_l1_ledger_in_conn(conn, today)
+            except LedgerCorruptedError:
+                if is_paid:
+                    conn.execute(
+                        "UPDATE analysis_queue SET blocked_reason = 'l1_ledger_corrupted', blocked_date = ?, updated_at = ? WHERE id = ?",
+                        (today, now_iso, queue_id),
+                    )
+                    return {"queue_id": queue_id, "blocked": "l1_ledger_corrupted", "http_status": 503}
+                return {"queue_id": queue_id, "status": qinfo["status"], "enqueue_source": "manual", "http_status": 200}
 
             in_flight_row = conn.execute(
                 "SELECT COUNT(*) AS cnt FROM analysis_queue "
@@ -286,14 +362,17 @@ class L1Service:
                 messages = build_l1_messages(work_ctx)
                 try:
                     reserved_pico = compute_reserved_max_cost_pico(messages, pricing_snap)
-                except PricingUnconfiguredError:
-                    conn.execute(
-                        "UPDATE analysis_queue SET blocked_reason = 'l1_pricing_unconfigured', blocked_date = ?, updated_at = ? WHERE id = ?",
-                        (today, now_iso, queue_id),
+                    budget_pico = usd_to_pico_ceiling(
+                        sys_cfg["l1"]["daily_budget_usd"], max_allowed=MAX_COMPUTABLE_BUDGET_USD
                     )
-                    return {"queue_id": queue_id, "blocked": "l1_pricing_unconfigured", "http_status": 503}
+                except PricingUnconfiguredError as exc:
+                    reason = str(exc) or "l1_pricing_unconfigured"
+                    conn.execute(
+                        "UPDATE analysis_queue SET blocked_reason = 'l1_pricing_unconfigured', blocked_date = ?, last_error = ?, updated_at = ? WHERE id = ?",
+                        (today, self._redactor.redact_text(reason), now_iso, queue_id),
+                    )
+                    return {"queue_id": queue_id, "blocked": "l1_pricing_unconfigured", "detail_code": reason, "http_status": 503}
 
-                budget_pico = usd_to_pico_ceiling(sys_cfg["l1"]["daily_budget_usd"])
                 committed_pico = sum_total_committed_pico(ledger)
                 if (int(ledger.get("completed_count") or 0) + in_flight_cnt >= daily_max_count) or (
                     committed_pico + reserved_pico > budget_pico
@@ -318,14 +397,17 @@ class L1Service:
         target_queue_id: int | None = None,
         custom_messages_override: list[dict[str, str]] | None = None,
     ) -> StageAResult | None:
-        """Stage A: Atomically select highest-priority runnable L1 queue task and persist write-ahead reservation
-        BEFORE any external HTTP connection is opened.
+        """Stage A ([P0-02], [P0-12], [P1-03]):
+        Acquires write transaction FIRST, then samples `now_dt` inside the lock so waiting on the lock across
+        Shanghai midnight always evaluates and records against the true post-lock Shanghai date.
         """
-        self.unblock_new_day_tasks()
-        today = self._clock.today_shanghai_str()
-        now_iso = self._clock.now_shanghai_iso()
-
         with self._db.write_transaction() as conn:
+            now_dt = self._clock.now_shanghai()
+            now_iso = format_shanghai_iso(now_dt)
+            today = now_dt.strftime("%Y-%m-%d")
+
+            _unblock_previous_day_tasks_in_conn(conn, today, now_iso)
+
             if target_queue_id is not None:
                 qrow = conn.execute(
                     "SELECT * FROM analysis_queue WHERE id = ? AND task_type = 'L1' AND status = 'pending'",
@@ -362,8 +444,9 @@ class L1Service:
             messages = custom_messages_override if custom_messages_override is not None else build_l1_messages(work_ctx)
 
             sys_cfg = load_system_config_in_conn(conn)
-            ledger = load_or_init_l1_ledger_in_conn(conn, today)
             daily_max_count = int(sys_cfg["l1"]["daily_max_count"])
+            driver = self._config.effective_l1_driver()
+            is_paid = driver == "openai"
 
             in_flight_row = conn.execute(
                 "SELECT COUNT(*) AS cnt FROM analysis_queue "
@@ -371,11 +454,54 @@ class L1Service:
             ).fetchone()
             in_flight_cnt = int(in_flight_row["cnt"]) if in_flight_row else 0
 
-            driver = self._config.effective_l1_driver()
-            is_paid = driver == "openai"
+            try:
+                ledger = load_or_init_l1_ledger_in_conn(conn, today)
+            except LedgerCorruptedError as exc:
+                # [P0-12] Corrupted existing ledger -> fail closed, ZERO external paid requests, preserve raw ledger row!
+                if is_paid:
+                    conn.execute(
+                        "UPDATE analysis_queue SET blocked_reason = 'l1_ledger_corrupted', blocked_date = ?, "
+                        "last_error = ?, updated_at = ? WHERE id = ?",
+                        (today, self._redactor.redact_text(str(exc)), now_iso, queue_id),
+                    )
+                    return StageAResult(
+                        allowed=False,
+                        is_paid=True,
+                        queue_id=queue_id,
+                        work_id=work_id,
+                        block_reason="l1_ledger_corrupted",
+                    )
+                # In pure zero-cost mock mode, inspect completed count from queue table without overwriting corrupted ledger
+                mock_done_today = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM analysis_queue WHERE task_type = 'L1' AND status = 'completed' AND completed_date = ?",
+                    (today,),
+                ).fetchone()["cnt"]
+                if int(mock_done_today) + in_flight_cnt >= daily_max_count:
+                    conn.execute(
+                        "UPDATE analysis_queue SET blocked_reason = 'l1_quota_exhausted', blocked_date = ?, updated_at = ? WHERE id = ?",
+                        (today, now_iso, queue_id),
+                    )
+                    return StageAResult(allowed=False, is_paid=False, queue_id=queue_id, work_id=work_id, block_reason="l1_quota_exhausted")
+                res_id = str(uuid.uuid4())
+                conn.execute(
+                    "UPDATE analysis_queue SET status = 'processing', active_reservation_id = ?, "
+                    "reservation_date = ?, reserved_max_cost_pico_usd = 0, blocked_reason = NULL, blocked_date = NULL, "
+                    "updated_at = ? WHERE id = ?",
+                    (res_id, today, now_iso, queue_id),
+                )
+                return StageAResult(
+                    allowed=True,
+                    is_paid=False,
+                    queue_id=queue_id,
+                    work_id=work_id,
+                    reservation_id=res_id,
+                    reservation_date=today,
+                    reserved_pico=0,
+                    messages=messages,
+                    work_context=work_ctx,
+                )
 
             if not is_paid:
-                # Mock mode ($0.00 cost, subject to daily_max_count)
                 if int(ledger.get("completed_count") or 0) + in_flight_cnt >= daily_max_count:
                     conn.execute(
                         "UPDATE analysis_queue SET blocked_reason = 'l1_quota_exhausted', blocked_date = ?, updated_at = ? WHERE id = ?",
@@ -403,7 +529,6 @@ class L1Service:
                 )
 
             # Paid live mode checks:
-            # 1) [P0-3] Restore hold check (persisted until next Shanghai 00:00, no manual unlock!)
             if bool(ledger.get("reconciliation_hold")):
                 conn.execute(
                     "UPDATE analysis_queue SET blocked_reason = 'l1_restore_hold', blocked_date = ?, updated_at = ? WHERE id = ?",
@@ -411,7 +536,6 @@ class L1Service:
                 )
                 return StageAResult(allowed=False, is_paid=True, queue_id=queue_id, work_id=work_id, block_reason="l1_restore_hold")
 
-            # 2) Usage contract circuit breaker
             if bool(ledger.get("usage_contract_violated")):
                 conn.execute(
                     "UPDATE analysis_queue SET blocked_reason = 'l1_usage_contract_violated', blocked_date = ?, updated_at = ? WHERE id = ?",
@@ -419,19 +543,21 @@ class L1Service:
                 )
                 return StageAResult(allowed=False, is_paid=True, queue_id=queue_id, work_id=work_id, block_reason="l1_usage_contract_violated")
 
-            # 3) Pricing confirmation & worst-case cost ceiling check
             pricing_snap = self._settings.resolve_effective_l1_pricing_snapshot(sys_cfg)
+            conn_base_url = self._settings.resolve_effective_l1_connection_url(sys_cfg)
             try:
                 reserved_pico = compute_reserved_max_cost_pico(messages, pricing_snap)
-            except PricingUnconfiguredError:
+                budget_pico = usd_to_pico_ceiling(
+                    sys_cfg["l1"]["daily_budget_usd"], max_allowed=MAX_COMPUTABLE_BUDGET_USD
+                )
+            except PricingUnconfiguredError as exc:
                 conn.execute(
-                    "UPDATE analysis_queue SET blocked_reason = 'l1_pricing_unconfigured', blocked_date = ?, updated_at = ? WHERE id = ?",
-                    (today, now_iso, queue_id),
+                    "UPDATE analysis_queue SET blocked_reason = 'l1_pricing_unconfigured', blocked_date = ?, "
+                    "last_error = ?, updated_at = ? WHERE id = ?",
+                    (today, self._redactor.redact_text(str(exc)), now_iso, queue_id),
                 )
                 return StageAResult(allowed=False, is_paid=True, queue_id=queue_id, work_id=work_id, block_reason="l1_pricing_unconfigured")
 
-            # 4) Daily count & pico-USD budget ceiling admission
-            budget_pico = usd_to_pico_ceiling(sys_cfg["l1"]["daily_budget_usd"])
             committed_pico = sum_total_committed_pico(ledger)
             if (int(ledger.get("completed_count") or 0) + in_flight_cnt >= daily_max_count) or (
                 committed_pico + reserved_pico > budget_pico
@@ -442,7 +568,6 @@ class L1Service:
                 )
                 return StageAResult(allowed=False, is_paid=True, queue_id=queue_id, work_id=work_id, block_reason="l1_quota_exhausted")
 
-            # Admitted -> Commit reservation into SQLite BEFORE leaving `with` block!
             res_id = str(uuid.uuid4())
             attempt_no = int(qrow["attempts"]) + 1
             call_entry = {
@@ -481,6 +606,7 @@ class L1Service:
                 messages=messages,
                 work_context=work_ctx,
                 pricing_snapshot=pricing_snap,
+                connection_base_url=conn_base_url,
             )
 
     def settle_stage_c(
@@ -493,14 +619,11 @@ class L1Service:
         raw_response: L1RawCallResponse | None,
         call_error: str | None = None,
     ) -> dict[str, Any]:
-        """Stage C ([P1-1]): Idempotent settlement keyed strictly by `(reservation_date, reservation_id)`:
-        - Monetary cost settles strictly onto `reservation_date` ledger at most once;
-        - Successful `completed_count` settles strictly onto actual `completion_date` (Shanghai date) at most once;
-        - Duplicate settlement / callback with the same `(reservation_date, reservation_id)` is a safe zero-mutation no-op.
+        """Stage C ([P0-02], [P1-1]):
+        Acquires write transaction FIRST, then samples `now_dt` & `completion_date` inside the lock:
+        - Monetary cost ALWAYS settles onto `reservation_date` ledger (idempotent per `(reservation_date, reservation_id)`);
+        - Successful `completed_count` ALWAYS settles onto post-lock `completion_date` ledger (idempotent once).
         """
-        now_iso = self._clock.now_shanghai_iso()
-        completion_date = self._clock.today_shanghai_str()
-
         parsed_l1: L1ResultSchema | None = None
         validation_err: str | None = call_error
         if raw_response is not None and validation_err is None:
@@ -512,11 +635,16 @@ class L1Service:
         redacted_err = self._redactor.redact_text(validation_err) if validation_err else None
 
         with self._db.write_transaction() as conn:
-            res_ledger = load_or_init_l1_ledger_in_conn(conn, reservation_date)
+            now_dt = self._clock.now_shanghai()
+            now_iso = format_shanghai_iso(now_dt)
+            completion_date = now_dt.strftime("%Y-%m-%d")
+
+            res_ledger: dict[str, Any] | None = None
             settled_pico = 0
             contract_violated = False
 
             if is_paid:
+                res_ledger = load_or_init_l1_ledger_in_conn(conn, reservation_date)
                 target_call: dict[str, Any] | None = None
                 for c in res_ledger["calls"]:
                     if c.get("reservation_id") == reservation_id:
@@ -525,7 +653,6 @@ class L1Service:
                 if target_call is None:
                     return {"status": "reservation_not_found", "duplicate": True}
 
-                # [P1-1] Idempotency gate: if already settled or unconfirmed_settled, return immediately with ZERO mutation!
                 if target_call.get("status") != "reserved":
                     return {
                         "status": target_call.get("status"),
@@ -546,13 +673,11 @@ class L1Service:
 
                 save_l1_ledger_in_conn(conn, reservation_date, res_ledger, now_iso)
 
-            # Conditional queue row update bound to (id, active_reservation_id, reservation_date)
             qrow = conn.execute(
                 "SELECT * FROM analysis_queue WHERE id = ? AND active_reservation_id = ? AND reservation_date = ?",
                 (queue_id, reservation_id, reservation_date),
             ).fetchone()
             if not qrow:
-                # Duplicate call in mock mode or already transitioned
                 return {"status": "already_transitioned", "duplicate": True, "settled_cost_pico_usd": settled_pico}
 
             work_id = int(qrow["work_id"])
@@ -605,17 +730,20 @@ class L1Service:
                     (new_attempts, total_task_settled_pico, analysis_id, completion_date, now_iso, queue_id),
                 )
 
-                # [P1-1] Increment completed_count strictly on `completion_date` (idempotent per reservation_id)
-                comp_ledger = (
-                    res_ledger
-                    if completion_date == reservation_date
-                    else load_or_init_l1_ledger_in_conn(conn, completion_date)
-                )
-                done_res_list: list[str] = comp_ledger.setdefault("completed_reservations", [])
-                if reservation_id not in done_res_list:
-                    done_res_list.append(reservation_id)
-                    comp_ledger["completed_count"] = int(comp_ledger.get("completed_count") or 0) + 1
-                    save_l1_ledger_in_conn(conn, completion_date, comp_ledger, now_iso)
+                try:
+                    comp_ledger = (
+                        res_ledger
+                        if (res_ledger is not None and completion_date == reservation_date)
+                        else load_or_init_l1_ledger_in_conn(conn, completion_date)
+                    )
+                    done_res_list: list[str] = comp_ledger.setdefault("completed_reservations", [])
+                    if reservation_id not in done_res_list:
+                        done_res_list.append(reservation_id)
+                        comp_ledger["completed_count"] = int(comp_ledger.get("completed_count") or 0) + 1
+                        save_l1_ledger_in_conn(conn, completion_date, comp_ledger, now_iso)
+                except LedgerCorruptedError:
+                    # Preserve corrupted completion-day ledger raw bytes without overwriting
+                    pass
 
                 return {
                     "status": "completed",
@@ -623,10 +751,10 @@ class L1Service:
                     "queue_id": queue_id,
                     "analysis_id": analysis_id,
                     "settled_cost_pico_usd": settled_pico,
+                    "completion_date": completion_date,
                     "attempts": new_attempts,
                 }
 
-            # Validation failed or upstream call errored -> do NOT write `analyses`
             next_status = "pending" if new_attempts < max_att else "failed"
             conn.execute(
                 "UPDATE analysis_queue SET status = ?, attempts = ?, active_reservation_id = NULL, "
@@ -647,7 +775,6 @@ class L1Service:
         target_queue_id: int | None = None,
         custom_messages_override: list[dict[str, str]] | None = None,
     ) -> dict[str, Any] | None:
-        """Process a single L1 task (up to max_attempts retries, each retry executing its own Stage A write-ahead reservation)."""
         stage_a = self.reserve_stage_a(
             target_queue_id=target_queue_id,
             custom_messages_override=custom_messages_override,
@@ -670,12 +797,18 @@ class L1Service:
                 if not stage_a.is_paid:
                     raw_resp = self._mock_analyzer.analyze(stage_a.messages or [], stage_a.work_context or {})
                 else:
-                    snap = stage_a.pricing_snapshot or {}
+                    snap = dict(stage_a.pricing_snapshot or {})
+                    if stage_a.connection_base_url:
+                        snap["_connection_base_url"] = stage_a.connection_base_url
                     client = self._live_client_factory(snap)
+                    max_out = min(
+                        L1_MAX_OUTPUT_TOKENS,
+                        max(1, int(snap.get("max_output_tokens") or L1_MAX_OUTPUT_TOKENS)),
+                    )
                     raw_resp = client.complete(
                         stage_a.messages or [],
                         model=str(snap["model"]),
-                        max_output_tokens=int(snap.get("max_output_tokens") or L1_MAX_OUTPUT_TOKENS),
+                        max_output_tokens=max_out,
                     )
             except (L1UpstreamError, Exception) as exc:
                 call_err = self._redactor.redact_text(f"{type(exc).__name__}:{exc}")
@@ -689,11 +822,9 @@ class L1Service:
                 call_error=call_err,
             )
 
-            # If completed or permanently failed (3 attempts), stop retrying this task
             if last_result.get("status") != "pending":
                 return last_result
 
-            # Task returned to `pending` with attempts < 3 -> immediately attempt retry with fresh Stage A reservation!
             stage_a = self.reserve_stage_a(
                 target_queue_id=current_queue_id,
                 custom_messages_override=custom_messages_override,
@@ -709,6 +840,5 @@ class L1Service:
                 break
             results.append(res)
             if res.get("status") == "blocked":
-                # If blocked due to global quota/pricing/hold, stop spinning until next tick
                 break
         return results

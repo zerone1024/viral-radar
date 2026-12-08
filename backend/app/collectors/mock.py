@@ -65,7 +65,7 @@ class MockCollector:
                 collects=0,
                 shares=620,
                 views=4500 if platform == "youtube" else None,
-                content_type="视频" if platform != "xhs" else "图文",
+                content_type="视频",
                 cover_url="",
                 work_url=_make_url(boom_id),
             )

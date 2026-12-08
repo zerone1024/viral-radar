@@ -5,7 +5,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
-from app.schemas.api import SettingsUpdatePayload
+from app.schemas.api import L1ConfirmPricingPayload, SettingsUpdatePayload
 
 router = APIRouter(tags=["Settings"])
 
@@ -17,9 +17,29 @@ def _get_settings_sync(container) -> dict[str, Any]:
 
 
 def _update_settings_sync(container, payload: SettingsUpdatePayload) -> dict[str, Any]:
+    # [P0-01]: General settings PUT endpoint NEVER confirms or transfers pricing onto an unconfirmed target.
+    # Pricing confirmation requires explicit POST /api/v1/settings/l1/confirm-pricing.
+    if payload.l1 is not None:
+        payload = payload.model_copy(
+            update={"l1": payload.l1.model_copy(update={"confirm_active_pricing": False})}
+        )
     container.settings_service.update_settings(payload)
     next_runs = container.scheduler_service.reload_from_settings()
     container.wake_workers()
+    ledger = container.l1_service.get_today_ledger_summary()
+    return container.settings_service.get_public_settings_view(ledger, next_runs)
+
+
+def _confirm_l1_pricing_sync(container, payload: L1ConfirmPricingPayload) -> dict[str, Any]:
+    try:
+        container.settings_service.confirm_active_l1_pricing(payload)
+    except ValueError as exc:
+        msg = str(exc)
+        if msg.startswith("active_target_mismatch:"):
+            raise HTTPException(status_code=409, detail=msg) from exc
+        raise HTTPException(status_code=422, detail=msg) from exc
+    container.wake_workers()
+    next_runs = container.scheduler_service.get_next_scheduled_runs()
     ledger = container.l1_service.get_today_ledger_summary()
     return container.settings_service.get_public_settings_view(ledger, next_runs)
 
@@ -32,6 +52,11 @@ async def get_settings(request: Request) -> dict[str, Any]:
 @router.put("/settings")
 async def update_settings(request: Request, payload: SettingsUpdatePayload) -> dict[str, Any]:
     return await asyncio.to_thread(_update_settings_sync, request.app.state.container, payload)
+
+
+@router.post("/settings/l1/confirm-pricing")
+async def confirm_l1_pricing(request: Request, payload: L1ConfirmPricingPayload) -> dict[str, Any]:
+    return await asyncio.to_thread(_confirm_l1_pricing_sync, request.app.state.container, payload)
 
 
 @router.post("/settings/l1/reconcile")

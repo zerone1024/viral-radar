@@ -56,3 +56,5 @@ for f in "$BACKUP_DIR"/viral_radar_*.db; do
         rm -f "$f"
     fi
 done
+
+echo "$FINAL_BACKUP"

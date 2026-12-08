@@ -1,15 +1,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Any, Protocol
 
 
 @dataclass
 class StandardizedPost:
     id: str
     title: str
-    create_time: int
-    likes: int
+    create_time: int | None
+    likes: int | None
     comments: int = 0
     collects: int = 0
     shares: int = 0
@@ -32,6 +32,7 @@ class FetchResult:
     observed_at: str
     account: StandardizedAccount
     posts: list[StandardizedPost] = field(default_factory=list)
+    partial_errors: list[dict[str, Any]] = field(default_factory=list)
 
 
 class CollectorProtocol(Protocol):

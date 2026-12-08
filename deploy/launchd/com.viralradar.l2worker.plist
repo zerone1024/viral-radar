@@ -1,5 +1,13 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Viral Radar Reference L2 Worker launchd Schedule (05:15 local / Asia/Shanghai)
+  Endpoint selection by deployment mode (backend:8000 is internal-only in all Docker Compose modes):
+    - Mode A (Default Internal CA HTTPS): https://localhost:8443 (pair with --ca-cert /path/to/viral-radar/caddy_root.crt)
+    - Mode B (Public Domain ACME HTTPS):  https://radar.yourdomain.com (omit --ca-cert)
+    - Mode C (Upstream TLS / Loopback):   http://127.0.0.1:8080 (omit --ca-cert)
+    - Local Uvicorn Dev (No Docker):      http://127.0.0.1:8000 (omit --ca-cert)
+-->
 <plist version="1.0">
 <dict>
     <key>Label</key>
@@ -8,8 +16,12 @@
     <array>
         <string>/usr/bin/python3</string>
         <string>/path/to/viral-radar/scripts/l2_worker.py</string>
+        <string>--env-file</string>
+        <string>/path/to/viral-radar/.env</string>
         <string>--api-base</string>
-        <string>http://127.0.0.1:8000</string>
+        <string>https://localhost:8443</string>
+        <string>--ca-cert</string>
+        <string>/path/to/viral-radar/caddy_root.crt</string>
         <string>--mode</string>
         <string>api</string>
         <string>--limit</string>
@@ -20,10 +32,6 @@
     <dict>
         <key>TZ</key>
         <string>Asia/Shanghai</string>
-        <key>WORKER_API_TOKEN</key>
-        <string>REPLACE_WITH_YOUR_WORKER_TOKEN</string>
-        <key>L2_LLM_API_KEY</key>
-        <string>REPLACE_WITH_YOUR_LLM_KEY</string>
     </dict>
     <key>StartCalendarInterval</key>
     <dict>

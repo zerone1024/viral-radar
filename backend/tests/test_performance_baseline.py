@@ -194,3 +194,33 @@ def test_performance_baseline_10k_works_p95_and_rss(make_client) -> None:
 
     rss_mb = _get_current_rss_mb()
     assert rss_mb < 512.0, f"Process RSS {rss_mb:.1f}MB exceeded 512MB baseline"
+
+
+def test_p1_08_real_uvicorn_process_p95_scan_150_and_target_pid_rss() -> None:
+    """[P1-08] Launch a standalone Uvicorn subprocess with APScheduler & background workers ENABLED,
+    seed 150 creators + 10,000 works + 1,000 analyses/transcripts + 50 SOPs, run 150-creator scan,
+    measure concurrency=5 HTTP P95 (<200ms / <150ms) and target Uvicorn PID RSS (<300MiB).
+    """
+    import importlib.util
+    from tests.conftest import REPO_ROOT
+
+    spec = importlib.util.spec_from_file_location("verify_perf_baseline", REPO_ROOT / "scripts" / "verify_perf_baseline.py")
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+
+    report = mod.run_real_process_benchmark(
+        soak_seconds=2.0,
+        samples=60,
+        concurrency=5,
+        warmup=10,
+    )
+    assert report["passed"] is True, f"Real-process baseline failed: {report}"
+    assert report["scan_150"]["status"] == "completed"
+    assert report["scan_150"]["success_count"] == 150
+    assert report["scan_150"]["works_upserted"] == 750
+    assert report["p95_ms"]["dashboard"] < 200.0
+    assert report["p95_ms"]["works_list"] < 200.0
+    assert report["p95_ms"]["work_detail"] < 150.0
+    assert report["peak_rss_mib"] < 300.0
+    assert report["health_status"] == "ok"

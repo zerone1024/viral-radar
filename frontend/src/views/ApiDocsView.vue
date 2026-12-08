@@ -76,9 +76,9 @@ curl -X POST https://localhost:8443/api/v1/worker/l2/claim \
   -H "Content-Type: application/json" \
   -d '{"worker_id": "macbook-l2", "limit": 2}'
 
-# 2. 使用内置零依赖 Python 参考 Worker (支持 --mode mock | api | cmd，每日 05:15 定时执行)
-WORKER_API_TOKEN=... L2_LLM_API_KEY=... \
-python3 scripts/l2_worker.py --api-base http://127.0.0.1:8000 --mode api --limit 5 --auto-create-sop</pre>
+# 2. 使用内置零依赖 Python 参考 Worker (支持 --env-file / --ca-cert，每日 05:15 定时执行)
+# Mode A (默认内部 CA HTTPS 8443) / Mode B (公网 HTTPS) / Mode C (127.0.0.1:8080) / 本地开发 (127.0.0.1:8000)
+python3 scripts/l2_worker.py --env-file ./.env --api-base https://localhost:8443 --ca-cert ./caddy_root.crt --mode api --limit 5 --auto-create-sop</pre>
     </section>
 
     <!-- Sync API & Local OpenCLI Zero-Cost Sync Script -->
@@ -107,8 +107,8 @@ WORKER_API_TOKEN=... python3 scripts/opencli_sync.py \
   --platform youtube --creator-id UC_xxx --fetch-video-details --fetch-transcript \
   --server http://127.0.0.1:8000
 
-# 按配置文件批量同步三平台对标账号（或使用 --fixture 离线样本联调）
-WORKER_API_TOKEN=... python3 scripts/opencli_sync.py --config creators.json --server https://localhost:8443</pre>
+# 按配置文件批量同步三平台对标账号（支持 --state-file 记录分阶段进度以保障重试幂等）
+WORKER_API_TOKEN=... python3 scripts/opencli_sync.py --config creators.json --state-file ./data/opencli_state.json --server https://localhost:8443</pre>
     </section>
   </div>
 </template>

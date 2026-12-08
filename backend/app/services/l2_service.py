@@ -15,6 +15,9 @@ from app.services.settings_service import load_system_config_in_conn
 from app.services.sop_service import create_sop_in_tx
 
 TERMINAL_TRANSCRIPT_STATUSES = frozenset({"completed", "not_applicable", "skipped_unconfigured", "failed"})
+TODAY_BLOCKED_L1_REASONS = frozenset(
+    {"l1_quota_exhausted", "l1_restore_hold", "l1_usage_contract_violated", "l1_ledger_corrupted"}
+)
 
 
 class LeaseConflictError(RuntimeError):
@@ -22,12 +25,7 @@ class LeaseConflictError(RuntimeError):
 
 
 class L2Service:
-    """Bearer-authenticated L2 Worker API service:
-    - Evidence convergence check (waits for active L1/transcript; allows all terminal / quota-blocked states & `'none'`);
-    - Atomic daily claim cap (completed today + currently unexpired processing leases);
-    - Real-time `now <= lease_expires_at` enforcement on `submit` & `fail` (even when reaper is paused!);
-    - Idempotent replay `200 OK` on `completed` task with matching `completed_lease_token` (even past original expiry).
-    """
+    """Bearer-authenticated L2 Worker API service ([P0-03] all lease & quota timestamps sampled inside write_transaction)."""
 
     def __init__(self, db: SQLiteCoordinator, clock: Clock, redactor: SecretRedactor) -> None:
         self._db = db
@@ -49,9 +47,8 @@ class L2Service:
             )
 
     def reap_expired_leases(self) -> int:
-        """Background reaper: revert expired `processing` L2 tasks to `pending` (if attempts < max_attempts) or `failed`."""
-        now_iso = self._clock.now_shanghai_iso()
         with self._db.write_transaction() as conn:
+            now_iso = format_shanghai_iso(self._clock.now_shanghai())
             expired = conn.execute(
                 "SELECT id, attempts, max_attempts FROM analysis_queue "
                 "WHERE task_type = 'L2' AND status = 'processing' "
@@ -76,10 +73,6 @@ class L2Service:
         work_id: int,
         today: str,
     ) -> tuple[bool, str, dict[str, Any] | None, str, dict[str, Any] | None]:
-        """Check whether upstream L1 and Transcript for `work_id` have converged to non-running states.
-        Returns (is_ready, l1_status, l1_obj, transcript_status, transcript_obj).
-        """
-        # 1) Check L1 state
         l1_analysis_row = conn.execute(
             "SELECT * FROM analyses WHERE work_id = ? AND level = 'L1'",
             (work_id,),
@@ -100,10 +93,9 @@ class L2Service:
             b_date = l1_active_q["blocked_date"]
             if q_st == "processing":
                 return False, "processing", None, "none", None
-            # Pending L1: only release L2 if L1 is blocked for today (quota exhausted / pricing unconfigured / restore hold)
             if b_reason == "l1_pricing_unconfigured":
                 l1_status = "pricing_unconfigured"
-            elif b_reason in ("l1_quota_exhausted", "l1_restore_hold", "l1_usage_contract_violated") and b_date == today:
+            elif b_reason in TODAY_BLOCKED_L1_REASONS and b_date == today:
                 l1_status = "quota_exhausted" if b_reason == "l1_quota_exhausted" else str(b_reason)
             else:
                 return False, "pending", None, "none", None
@@ -120,7 +112,6 @@ class L2Service:
             ).fetchone()
             l1_status = "failed" if (last_l1_q and last_l1_q["status"] == "failed") else "none"
 
-        # 2) Check Transcript state
         tr_row = conn.execute("SELECT * FROM transcripts WHERE work_id = ?", (work_id,)).fetchone()
         tr_active_q = conn.execute(
             "SELECT status FROM analysis_queue "
@@ -151,17 +142,16 @@ class L2Service:
         return True, l1_status, l1_obj, tr_st, tr_obj
 
     def claim_tasks(self, worker_id: str, limit: int = 1) -> dict[str, Any]:
-        now_dt = self._clock.now_shanghai()
-        now_iso = format_shanghai_iso(now_dt)
-        today = self._clock.today_shanghai_str()
-
         with self._db.write_transaction() as conn:
+            # [P0-03] Sample clock strictly AFTER acquiring write lock!
+            now_dt = self._clock.now_shanghai()
+            now_iso = format_shanghai_iso(now_dt)
+            today = now_dt.strftime("%Y-%m-%d")
+
             sys_cfg = load_system_config_in_conn(conn)
             daily_max = int(sys_cfg["l2"]["daily_max_count"])
             lease_minutes = int(sys_cfg["l2"]["lease_minutes"])
 
-            # Count today's completed L2 tasks + currently unexpired processing L2 leases
-            # Note: expired leases (`now_iso > lease_expires_at`) do NOT occupy today's quota even if reaper hasn't run!
             completed_today_row = conn.execute(
                 "SELECT COUNT(*) AS cnt FROM analysis_queue "
                 "WHERE task_type = 'L2' AND status = 'completed' AND completed_date = ?",
@@ -179,7 +169,6 @@ class L2Service:
             if remaining_quota <= 0:
                 return {"tasks": [], "reason": "daily_quota_reached", "remaining_quota": 0}
 
-            # Also allow reclaiming expired `processing` tasks inline if reaper was paused (respecting max_attempts)!
             expired_rows = conn.execute(
                 "SELECT id, attempts, max_attempts FROM analysis_queue "
                 "WHERE task_type = 'L2' AND status = 'processing' "
@@ -189,20 +178,13 @@ class L2Service:
             for er in expired_rows:
                 new_att = int(er["attempts"]) + 1
                 max_att = int(er["max_attempts"] or 3)
-                if new_att >= max_att:
-                    conn.execute(
-                        "UPDATE analysis_queue SET status = 'failed', attempts = ?, "
-                        "claimed_by = NULL, lease_token = NULL, lease_expires_at = NULL, "
-                        "last_error = 'lease_expired', updated_at = ? WHERE id = ?",
-                        (new_att, now_iso, er["id"]),
-                    )
-                else:
-                    conn.execute(
-                        "UPDATE analysis_queue SET status = 'pending', attempts = ?, "
-                        "claimed_by = NULL, lease_token = NULL, lease_expires_at = NULL, "
-                        "last_error = 'lease_expired', updated_at = ? WHERE id = ?",
-                        (new_att, now_iso, er["id"]),
-                    )
+                next_st = "failed" if new_att >= max_att else "pending"
+                conn.execute(
+                    "UPDATE analysis_queue SET status = ?, attempts = ?, "
+                    "claimed_by = NULL, lease_token = NULL, lease_expires_at = NULL, "
+                    "last_error = 'lease_expired', updated_at = ? WHERE id = ?",
+                    (next_st, new_att, now_iso, er["id"]),
+                )
 
             max_to_claim = min(int(limit), remaining_quota)
             candidates = conn.execute(
@@ -292,10 +274,12 @@ class L2Service:
             }
 
     def submit_result(self, queue_id: int, payload: L2SubmitPayload) -> dict[str, Any]:
-        now_iso = self._clock.now_shanghai_iso()
-        today = self._clock.today_shanghai_str()
-
         with self._db.write_transaction() as conn:
+            # [P0-03] Sample clock strictly AFTER acquiring write lock!
+            now_dt = self._clock.now_shanghai()
+            now_iso = format_shanghai_iso(now_dt)
+            today = now_dt.strftime("%Y-%m-%d")
+
             qrow = conn.execute(
                 "SELECT * FROM analysis_queue WHERE id = ? AND task_type = 'L2'",
                 (queue_id,),
@@ -313,7 +297,7 @@ class L2Service:
                     "idempotent_replay": True,
                 }
 
-            # 2) Real-time lease state, token match, and `now <= lease_expires_at` enforcement (NEVER relies on reaper!)
+            # 2) Real-time post-lock lease state, token match, and `now_iso <= lease_expires_at` check
             if qrow["status"] != "processing":
                 raise LeaseConflictError(f"stale_lease_status:{qrow['status']}")
             if qrow["lease_token"] != payload.lease_token:
@@ -321,7 +305,6 @@ class L2Service:
             if not qrow["lease_expires_at"] or now_iso > str(qrow["lease_expires_at"]):
                 raise LeaseConflictError("lease_expired")
 
-            # 3) First valid submission -> persist L2 analysis & optional single SOP atomically
             work_id = int(qrow["work_id"])
             wrow = conn.execute("SELECT * FROM works WHERE id = ?", (work_id,)).fetchone()
             if not wrow:
@@ -418,10 +401,12 @@ class L2Service:
             }
 
     def report_failure(self, queue_id: int, payload: L2FailPayload) -> dict[str, Any]:
-        now_iso = self._clock.now_shanghai_iso()
         redacted_err = self._redactor.redact_text(payload.error_message)
 
         with self._db.write_transaction() as conn:
+            # [P0-03] Sample clock strictly AFTER acquiring write lock!
+            now_iso = format_shanghai_iso(self._clock.now_shanghai())
+
             qrow = conn.execute(
                 "SELECT * FROM analysis_queue WHERE id = ? AND task_type = 'L2'",
                 (queue_id,),

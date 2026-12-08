@@ -1,4 +1,12 @@
 # Viral Radar Reference L2 Worker Daily Schedule (05:15 Asia/Shanghai)
-# Install via `crontab -e` after updating path & WORKER_API_TOKEN env file:
+# Endpoint mapping by deployment mode (note: backend:8000 is internal-only in Docker Compose):
+#   - Mode A (Default Internal CA HTTPS): --api-base https://localhost:8443 --ca-cert ./caddy_root.crt
+#     (Export Caddy CA once via: `docker compose cp proxy:/data/caddy/pki/authorities/local/root.crt ./caddy_root.crt`)
+#   - Mode B (Public Domain ACME HTTPS):  --api-base https://radar.yourdomain.com
+#   - Mode C (Upstream TLS / Loopback):   --api-base http://127.0.0.1:8080
+#   - Local Uvicorn Dev (No Docker):      --api-base http://127.0.0.1:8000
+#
+# Note: `set -a; [ -f ./.env ] && . ./.env; set +a` exports `.env` variables to child processes,
+# and `--env-file ./.env` provides direct Python fallback parsing without printing secrets.
 CRON_TZ=Asia/Shanghai
-15 5 * * * cd /path/to/viral-radar && . ./.env && /usr/bin/env python3 scripts/l2_worker.py --api-base https://localhost:8443 --mode api --limit 5 --auto-create-sop >> /tmp/viral_radar_l2.log 2>&1
+15 5 * * * cd /path/to/viral-radar && set -a && [ -f ./.env ] && . ./.env && set +a && /usr/bin/env python3 scripts/l2_worker.py --env-file ./.env --api-base "${VIRAL_RADAR_SERVER:-https://localhost:8443}" --mode api --limit 5 --auto-create-sop >> /tmp/viral_radar_l2.log 2>&1

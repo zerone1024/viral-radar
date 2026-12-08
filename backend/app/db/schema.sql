@@ -249,8 +249,12 @@ CREATE INDEX IF NOT EXISTS idx_sop_demo_life_updated
 CREATE INDEX IF NOT EXISTS idx_scan_log_scope_status
     ON scan_log(scope, status);
 
-CREATE INDEX IF NOT EXISTS idx_scan_log_external_batch
-    ON scan_log(is_demo_domain, external_batch_id) WHERE external_batch_id IS NOT NULL;
+DROP INDEX IF EXISTS idx_scan_log_external_batch;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_scan_log_unique_batch_claim
+    ON scan_log(COALESCE(is_demo_domain, -1), scope, external_batch_id)
+    WHERE external_batch_id IS NOT NULL
+      AND status IN ('pending', 'running', 'completed');
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_aq_unique_active_task
     ON analysis_queue(work_id, task_type) WHERE status IN ('pending', 'processing');

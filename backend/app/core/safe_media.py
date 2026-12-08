@@ -21,6 +21,8 @@ pillow_heif.register_heif_opener()
 
 MAX_COVER_BYTES = 10 * 1024 * 1024  # 10 MiB
 MAX_MEDIA_STREAM_BYTES = 80 * 1024 * 1024  # 80 MiB for temporary audio/video stream
+MAX_TRANSCRIPT_RESULT_BYTES = 5 * 1024 * 1024  # 5 MiB cap for vendor ASR JSON result ([P1-05])
+MAX_VENDOR_UPLOAD_RESP_BYTES = 64 * 1024  # 64 KiB cap for vendor OSS upload response ([P1-05])
 MAX_IMAGE_PIXELS = 25_000_000
 MAX_IMAGE_DIMENSION = 12_000
 MAX_COVER_LONG_EDGE = 960
@@ -373,6 +375,124 @@ class SafeMediaFetcher:
                     return bytes(buf), content_type
 
         raise SafeMediaError("too_many_redirects")
+
+    def validate_vendor_https_target(
+        self,
+        url: str,
+        *,
+        allowed_domain_suffixes: tuple[str, ...],
+        deadline: float,
+    ) -> tuple[str, int, tuple[str, ...]]:
+        """[P1-05] Validate a vendor-returned URL (such as DashScope OSS upload_host or transcription_url):
+        1. Strictly require `https://` and forbid embedded credentials;
+        2. Forbid bare IP literals and require hostname to match `allowed_domain_suffixes`;
+        3. Resolve DNS within deadline and require EVERY candidate IP to pass `is_strictly_public_ip`.
+        """
+        if not url or not isinstance(url, str):
+            raise SSRFBlockedError("empty_vendor_url")
+        clean_url = url.strip()
+        parsed = urlparse(clean_url)
+        if parsed.scheme.lower() != "https":
+            raise SSRFBlockedError(f"vendor_https_required:{parsed.scheme}")
+        host = (parsed.hostname or "").strip("[]").lower().rstrip(".")
+        if not host or host == "localhost" or host.endswith(".localhost"):
+            raise SSRFBlockedError(f"disallowed_vendor_host:{host}")
+        if parsed.username or parsed.password:
+            raise SSRFBlockedError("credentials_in_vendor_url_forbidden")
+        try:
+            ipaddress.ip_address(host)
+            raise SSRFBlockedError(f"vendor_ip_literal_forbidden:{host}")
+        except ValueError:
+            pass
+
+        norm_suffixes = tuple(s.lower().strip(".") for s in allowed_domain_suffixes if s and s.strip("."))
+        if not norm_suffixes or not any(host == suf or host.endswith("." + suf) for suf in norm_suffixes):
+            raise SSRFBlockedError(f"vendor_domain_not_allowed:{host}")
+
+        _scheme, hostname, port, approved_ips = self._resolve_and_approve_hop(clean_url, deadline)
+        return hostname, port, approved_ips
+
+    def request_vendor_https(
+        self,
+        method: str,
+        url: str,
+        *,
+        allowed_domain_suffixes: tuple[str, ...],
+        headers: list[tuple[bytes, bytes]] | None = None,
+        content: bytes | None = None,
+        max_response_bytes: int = MAX_TRANSCRIPT_RESULT_BYTES,
+        total_deadline_sec: float = 20.0,
+        accepted_statuses: tuple[int, ...] = (200,),
+    ) -> tuple[int, bytes, str]:
+        """[P1-05] Execute a single-hop (zero-redirect) HTTPS request over HopPinnedNetworkBackend
+        with total monotonic deadline and streaming response byte limit.
+        """
+        deadline = time.monotonic() + float(total_deadline_sec)
+        clean_url = (url or "").strip()
+        hostname, port, approved_ips = self.validate_vendor_https_target(
+            clean_url,
+            allowed_domain_suffixes=allowed_domain_suffixes,
+            deadline=deadline,
+        )
+        hop_backend = HopPinnedNetworkBackend(
+            expected_host=hostname,
+            expected_port=port,
+            approved_ips=approved_ips,
+            deadline=deadline,
+            dialer=self._dialer,
+        )
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise MediaTimeoutError("total_deadline_exceeded")
+
+        req_headers: list[tuple[bytes, bytes]] = [
+            (b"User-Agent", b"ViralRadarMediaGateway/1.0"),
+            (b"Connection", b"close"),
+        ]
+        if headers:
+            for hk, hv in headers:
+                if hk.lower() not in (b"host", b"connection", b"user-agent"):
+                    req_headers.append((hk, hv))
+
+        with httpcore.ConnectionPool(
+            ssl_context=self._ssl_context,
+            network_backend=hop_backend,
+            max_connections=1,
+            max_keepalive_connections=0,
+        ) as pool:
+            with pool.stream(
+                method.upper(),
+                clean_url,
+                headers=req_headers,
+                content=content,
+                extensions={"timeout": {"connect": rem, "read": rem, "write": rem, "pool": rem}},
+            ) as resp:
+                status = resp.status
+                resp_headers = {
+                    k.decode("latin-1").lower(): v.decode("latin-1", errors="replace")
+                    for k, v in resp.headers
+                }
+                if status in (301, 302, 303, 307, 308):
+                    raise SSRFBlockedError(f"vendor_redirect_forbidden:{status}")
+                if status not in accepted_statuses:
+                    raise SafeMediaError(f"vendor_http_status:{status}")
+
+                cl_raw = resp_headers.get("content-length")
+                if cl_raw and cl_raw.isdigit() and int(cl_raw) > max_response_bytes:
+                    raise MediaTooLargeError(f"content_length_exceeded:{cl_raw}>{max_response_bytes}")
+
+                buf = bytearray()
+                for chunk in resp.iter_stream():
+                    if time.monotonic() > deadline:
+                        raise MediaTimeoutError("stream_deadline_exceeded")
+                    if not chunk:
+                        continue
+                    if len(buf) + len(chunk) > max_response_bytes:
+                        raise MediaTooLargeError(f"stream_bytes_exceeded:{max_response_bytes}")
+                    buf.extend(chunk)
+
+                content_type = resp_headers.get("content-type", "application/octet-stream")
+                return status, bytes(buf), content_type
 
 
 def transcode_image_bytes_to_webp(raw_bytes: bytes, max_long_edge: int = MAX_COVER_LONG_EDGE) -> bytes:

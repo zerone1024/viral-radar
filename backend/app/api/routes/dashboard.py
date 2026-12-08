@@ -77,7 +77,10 @@ def _query_dashboard_sync(container, include_demo: bool) -> dict[str, Any]:
 
         health_status = "healthy"
         health_message = "运行正常"
-        if latest_scan:
+        if l1_ledger.get("ledger_corrupted"):
+            health_status = "error"
+            health_message = "今日 L1 财务账本校验异常：已自动熔断暂停付费调用并保留现场"
+        elif latest_scan:
             st = latest_scan["status"]
             if st in ("failed", "completed_with_errors"):
                 health_status = "error" if st == "failed" else "warning"
@@ -125,6 +128,7 @@ def _query_dashboard_sync(container, include_demo: bool) -> dict[str, Any]:
                 "latest_scan": latest_scan,
                 "l1_quota_exhausted": l1_quota_exhausted,
                 "l1_restore_hold": bool(l1_ledger["reconciliation_hold"]),
+                "l1_ledger_corrupted": bool(l1_ledger.get("ledger_corrupted")),
                 "l1_today_committed_usd": l1_ledger["total_committed_usd"],
                 "l1_daily_budget_usd": l1_ledger["daily_budget_usd"],
             },

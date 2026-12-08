@@ -155,6 +155,9 @@ python3 scripts/l2_worker.py --api-base http://127.0.0.1:8000 --mode api --limit
 # 后端全量测试（覆盖 AC-1 ~ AC-18、4 项 Gate 2 补丁、opencli_sync 与 10,000 作品压测）
 uv run --project backend --python 3.12 pytest backend/tests -v
 
+# PRD §6 独立真实进程性能与内存基线验收（默认 600s 10分钟驻留，可通过 --soak-seconds 调整时长）
+uv run --project backend --python 3.12 python scripts/verify_perf_baseline.py --soak-seconds 600
+
 # 前端类型检查、组件单测与生产构建
 cd frontend && npm run typecheck && npm run test -- --run && npm run build
 ```

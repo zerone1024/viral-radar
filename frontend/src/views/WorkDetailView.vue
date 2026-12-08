@@ -7,10 +7,11 @@ import type { WorkDetailResponse } from '../api/types'
 import CoverImage from '../components/CoverImage.vue'
 import GradeBadge from '../components/GradeBadge.vue'
 import PlatformBadge from '../components/PlatformBadge.vue'
-import { formatCompactCount, formatDateTime, tierLabel } from '../utils/format'
+import { formatCompactCount, formatDateTime, isSafePlatformWorkUrl, tierLabel } from '../utils/format'
 
 const route = useRoute()
 const detail = ref<WorkDetailResponse | null>(null)
+const loadedWorkId = ref<number | null>(null)
 const loading = ref(true)
 const activeTab = ref<'L1' | 'L2'>('L1')
 const showFrozenSamples = ref(false)
@@ -18,23 +19,59 @@ const manualTranscriptText = ref('')
 const statusToast = ref('')
 const savingTranscript = ref(false)
 const savingSop = ref(false)
+let latestLoadSeq = 0
 
 const workId = computed(() => Number(route.params.id))
 
-async function loadDetail() {
-  if (!workId.value) return
-  loading.value = true
+const safeExternalWorkUrl = computed(() => {
+  const w = detail.value?.work
+  if (!w || !w.work_url) return null
+  if (w.work_url_safe === false) return null
+  return isSafePlatformWorkUrl(w.platform, w.work_url) ? w.work_url.trim() : null
+})
+
+async function loadDetail(preserveEditorOnSameWork = false) {
+  const targetId = workId.value
+  if (!targetId || Number.isNaN(targetId)) return
+  const seq = ++latestLoadSeq
+  const switchingWork = loadedWorkId.value !== targetId
+
+  // [P1-04]: Clear stale entity & editor state immediately when navigating to another work ID
+  if (switchingWork) {
+    detail.value = null
+    loadedWorkId.value = null
+    manualTranscriptText.value = ''
+    showFrozenSamples.value = false
+  }
+  loading.value = switchingWork || !detail.value
+
   try {
-    const res = await apiClient.getWorkDetail(workId.value)
+    const res = await apiClient.getWorkDetail(targetId)
+    // [P1-04]: Only adopt response if request generation AND active route work ID AND returned entity ID all match!
+    if (seq !== latestLoadSeq || workId.value !== targetId || res.work.id !== targetId) {
+      return
+    }
     detail.value = res
-    manualTranscriptText.value = res.transcript?.content || ''
+    loadedWorkId.value = res.work.id
+    if (!preserveEditorOnSameWork || switchingWork) {
+      manualTranscriptText.value = res.transcript?.content || ''
+    }
   } finally {
-    loading.value = false
+    if (seq === latestLoadSeq && workId.value === targetId) {
+      loading.value = false
+    }
   }
 }
 
-watch(() => route.params.id, loadDetail)
-onMounted(loadDetail)
+watch(
+  () => route.params.id,
+  () => {
+    loadDetail(false)
+  }
+)
+onMounted(() => {
+  loadDetail(false)
+})
 
 function notify(msg: string) {
   statusToast.value = msg
@@ -44,59 +81,92 @@ function notify(msg: string) {
 }
 
 async function handleRegrade() {
+  const targetId = loadedWorkId.value
+  if (!targetId || targetId !== workId.value) return
   try {
-    detail.value = await apiClient.regradeWork(workId.value)
-    notify('已基于冻结分母重新判定当前等级')
+    const res = await apiClient.regradeWork(targetId)
+    if (workId.value === targetId && res.work.id === targetId) {
+      detail.value = res
+      loadedWorkId.value = res.work.id
+      notify('已基于冻结分母重新判定当前等级')
+    }
   } catch (err: any) {
-    notify(`重判失败: ${err?.message}`)
+    if (workId.value === targetId) notify(`重判失败: ${err?.message}`)
   }
 }
 
 async function handleRunL1() {
+  const targetId = loadedWorkId.value
+  if (!targetId || targetId !== workId.value) return
   try {
-    await apiClient.triggerWorkL1(workId.value)
-    notify('L1 快评任务已入队')
-    setTimeout(loadDetail, 700)
+    await apiClient.triggerWorkL1(targetId)
+    if (workId.value === targetId) {
+      notify('L1 快评任务已入队')
+      setTimeout(() => {
+        if (workId.value === targetId) loadDetail(true)
+      }, 700)
+    }
   } catch (err: any) {
-    notify(`L1 触发受阻 (${err?.status || ''}): ${err?.message}`)
-    await loadDetail()
+    if (workId.value === targetId) {
+      notify(`L1 触发受阻 (${err?.status || ''}): ${err?.message}`)
+      await loadDetail(true)
+    }
   }
 }
 
 async function handleEnqueueL2() {
+  const targetId = loadedWorkId.value
+  if (!targetId || targetId !== workId.value) return
   try {
-    await apiClient.triggerWorkL2(workId.value)
-    notify('L2 深度拆解已升级为手动待办，等待外部 L2 Worker 认领')
-    await loadDetail()
+    await apiClient.triggerWorkL2(targetId)
+    if (workId.value === targetId) {
+      notify('L2 深度拆解已升级为手动待办，等待外部 L2 Worker 认领')
+      await loadDetail(true)
+    }
   } catch (err: any) {
-    notify(`L2 入队失败: ${err?.message}`)
+    if (workId.value === targetId) notify(`L2 入队失败: ${err?.message}`)
   }
 }
 
 async function handleSaveTranscript() {
-  if (!manualTranscriptText.value.trim()) {
+  const targetId = workId.value
+  // [P1-04]: Refuse to save unless the currently loaded detail entity matches the active route work ID!
+  if (!detail.value || loadedWorkId.value !== targetId || detail.value.work.id !== targetId) {
+    notify('当前作品详情尚未加载完成，已阻止跨作品保存')
+    return
+  }
+  const textToSave = manualTranscriptText.value
+  if (!textToSave.trim()) {
     notify('逐字稿正文不能为空')
     return
   }
   savingTranscript.value = true
   try {
-    await apiClient.saveManualTranscript(workId.value, manualTranscriptText.value)
-    notify('人工逐字稿已保存（最高优先级保护生效）')
-    await loadDetail()
+    await apiClient.saveManualTranscript(targetId, textToSave)
+    if (workId.value === targetId) {
+      notify('人工逐字稿已保存（最高优先级保护生效）')
+      await loadDetail(false)
+    }
   } catch (err: any) {
-    notify(`保存失败: ${err?.message}`)
+    if (workId.value === targetId) notify(`保存失败: ${err?.message}`)
   } finally {
     savingTranscript.value = false
   }
 }
 
 async function handleExtractTranscript() {
+  const targetId = loadedWorkId.value
+  if (!targetId || targetId !== workId.value) return
   try {
-    await apiClient.triggerTranscriptExtract(workId.value, false)
-    notify('已触发后台逐字稿提取')
-    setTimeout(loadDetail, 800)
+    await apiClient.triggerTranscriptExtract(targetId, false)
+    if (workId.value === targetId) {
+      notify('已触发后台逐字稿提取')
+      setTimeout(() => {
+        if (workId.value === targetId) loadDetail(true)
+      }, 800)
+    }
   } catch (err: any) {
-    notify(`触发提取失败: ${err?.message}`)
+    if (workId.value === targetId) notify(`触发提取失败: ${err?.message}`)
   }
 }
 
@@ -228,14 +298,22 @@ const maxSnapMetric = computed(() => {
             </span>
             <span>发布时间：{{ formatDateTime(detail.work.create_time) }}</span>
             <a
-              v-if="detail.work.work_url"
-              :href="detail.work.work_url"
+              v-if="safeExternalWorkUrl"
+              :href="safeExternalWorkUrl"
               target="_blank"
               rel="noopener noreferrer"
+              data-testid="safe-work-url-link"
               class="inline-flex items-center gap-1 text-zinc-700 hover:text-zinc-950"
             >
               原作品链接 <ExternalLink class="w-3 h-3" />
             </a>
+            <span
+              v-else-if="detail.work.work_url"
+              data-testid="blocked-work-url-text"
+              class="text-zinc-400"
+            >
+              非白名单作品地址（已禁用外跳）
+            </span>
           </div>
         </div>
       </div>

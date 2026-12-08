@@ -38,13 +38,16 @@ class OpenAICompatibleL1Client:
     ) -> L1RawCallResponse:
         if not self._api_key:
             raise L1UpstreamError("l1_api_key_unconfigured")
+        max_tok = int(max_output_tokens)
+        if max_tok < 1 or max_tok > 512:
+            raise L1UpstreamError(f"l1_max_output_tokens_out_of_approved_bounds:{max_output_tokens}")
 
         body: dict[str, Any] = {
             "model": model,
             "messages": messages,
             "temperature": 0.2,
-            "max_tokens": int(max_output_tokens),
-            "max_completion_tokens": int(max_output_tokens),
+            "max_tokens": max_tok,
+            "max_completion_tokens": max_tok,
             "stream": False,
             "response_format": {"type": "json_object"},
         }

@@ -59,13 +59,18 @@ def test_ac4_scan_dedup_mock_isolation_and_restart_recovery(make_client) -> None
         assert conn.execute("SELECT COUNT(*) FROM creator_snapshots").fetchone()[0] == 3
         assert conn.execute("SELECT COUNT(*) FROM works WHERE is_demo = 1").fetchone()[0] == 15
         assert conn.execute("SELECT COUNT(*) FROM work_snapshots").fetchone()[0] == 15
-        # Note: Douyin & YouTube T2 booms are videos -> L1 + transcript + L2 (3 each = 6);
-        # XHS T2 boom is image note ('图文') -> L1 + L2 in analysis_queue + direct terminal transcripts(not_applicable)
-        # Let's check total boom works = 3 T2 booms!
+        # [P0-04] AC-4: All 3 platform demo booms are video booms -> 3 L1 + 3 L2 + 3 transcript = 9 analysis_queue rows!
+        assert conn.execute("SELECT COUNT(*) FROM analysis_queue").fetchone()[0] == 9
         booms = conn.execute("SELECT id, platform, content_type, grade, r_value, m_value FROM works WHERE is_demo = 1 AND grade = 'T2'").fetchall()
         assert len(booms) == 3
         for b in booms:
+            assert b["content_type"] == "视频"
             assert b["r_value"] == 45.00 and b["m_value"] == 0.225
+            q_types = {
+                r["task_type"]
+                for r in conn.execute("SELECT task_type FROM analysis_queue WHERE work_id = ?", (b["id"],)).fetchall()
+            }
+            assert q_types == {"L1", "L2", "transcript"}
 
         # 3) Verify C_real_idle (is_demo=0) has ZERO simulated snapshots or works!
         c_real = conn.execute("SELECT * FROM creators WHERE id = ?", (real_cid,)).fetchone()

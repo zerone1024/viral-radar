@@ -1,0 +1,219 @@
+{
+  "_upstream_source": {
+    "repository": "https://github.com/jackwener/OpenCLI",
+    "commit": "5ee6512a74cb67cad88e2e5f41c31dac0e22effa",
+    "verified_commands": [
+      "opencli douyin user-videos <sec_uid> --format json",
+      "opencli douyin profile --format json",
+      "opencli xiaohongshu user <user_id> --format json",
+      "opencli youtube channel <channel_id> --format json",
+      "opencli youtube video <video_id> --format json",
+      "opencli youtube transcript <video_id> --format json"
+    ]
+  },
+  "creators": [
+    {
+      "platform": "douyin",
+      "creator_id": "MS4wLjABAAAA_opencli_dy01",
+      "uid": "988100200",
+      "name": "OpenCLI抖音测评号",
+      "profile_response": {
+        "ok": true,
+        "data": [
+          {
+            "uid": "988100200",
+            "nickname": "OpenCLI抖音测评号",
+            "signature": "专注AI工作流与工程化实测",
+            "follower_count": 20000,
+            "following_count": 36,
+            "total_favorited": 185000,
+            "aweme_count": 42
+          }
+        ]
+      },
+      "response": {
+        "ok": true,
+        "data": [
+          {
+            "index": 1,
+            "aweme_id": "744000101",
+            "title": "日常测评1：提示词模板整理",
+            "duration": 45,
+            "digg_count": 100,
+            "play_url": "https://v26-web.douyinvod.com/demo1.mp4",
+            "top_comments": []
+          },
+          {
+            "index": 2,
+            "aweme_id": "744000102",
+            "title": "日常测评2：命令行自动化入门",
+            "duration": 52,
+            "digg_count": 100,
+            "play_url": "https://v26-web.douyinvod.com/demo2.mp4",
+            "top_comments": []
+          },
+          {
+            "index": 3,
+            "aweme_id": "744000103",
+            "title": "日常测评3：本地知识库目录规范",
+            "duration": 61,
+            "digg_count": 100,
+            "play_url": "https://v26-web.douyinvod.com/demo3.mp4",
+            "top_comments": []
+          },
+          {
+            "index": 4,
+            "aweme_id": "744000104",
+            "title": "抖音OpenCLI爆款视频：零API成本搭一套跨平台选题雷达",
+            "duration": 98,
+            "digg_count": 5000,
+            "play_url": "https://v26-web.douyinvod.com/demo4.mp4",
+            "top_comments": [
+              {
+                "user": "测试读者A",
+                "text": "这套架构太实用了",
+                "likes": 128
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "platform": "xiaohongshu",
+      "creator_id": "65f00a1b2c3d4e",
+      "name": "OpenCLI小红书博主",
+      "followers": 15000,
+      "response": {
+        "ok": true,
+        "data": [
+          {
+            "id": "6751a0000000000001000101",
+            "title": "效率笔记1：阅读清单极简法",
+            "type": "normal",
+            "likes": "100",
+            "cover": "https://sns-webpic-qc.xhscdn.com/20261209/demo1.jpg",
+            "url": "https://www.xiaohongshu.com/user/profile/65f00a1b2c3d4e/6751a0000000000001000101?xsec_token=demo_tok_1"
+          },
+          {
+            "id": "6751a0000000000001000102",
+            "title": "效率笔记2：周复盘四象限表格",
+            "type": "normal",
+            "likes": "100",
+            "cover": "https://sns-webpic-qc.xhscdn.com/20261209/demo2.jpg",
+            "url": "https://www.xiaohongshu.com/user/profile/65f00a1b2c3d4e/6751a0000000000001000102?xsec_token=demo_tok_2"
+          },
+          {
+            "id": "6751a0000000000001000103",
+            "title": "效率笔记3：卡片盒命名小技巧",
+            "type": "normal",
+            "likes": "100",
+            "cover": "https://sns-webpic-qc.xhscdn.com/20261209/demo3.jpg",
+            "url": "https://www.xiaohongshu.com/user/profile/65f00a1b2c3d4e/6751a0000000000001000103?xsec_token=demo_tok_3"
+          },
+          {
+            "id": "6751a0000000000001000199",
+            "title": "小红书OpenCLI爆款图文：把选题成功率提升5倍的证据冻结法",
+            "type": "normal",
+            "likes": "4500",
+            "cover": "https://sns-webpic-qc.xhscdn.com/20261209/demo_boom.jpg",
+            "url": "https://www.xiaohongshu.com/user/profile/65f00a1b2c3d4e/6751a0000000000001000199?xsec_token=demo_tok_99"
+          }
+        ]
+      }
+    },
+    {
+      "platform": "youtube",
+      "creator_id": "UC_opencli_yt_channel",
+      "response": {
+        "ok": true,
+        "data": [
+          { "field": "name", "value": "OpenCLI YT Lab" },
+          { "field": "channelId", "value": "UC_opencli_yt_channel" },
+          { "field": "handle", "value": "@opencli_yt_lab" },
+          { "field": "avatar", "value": "https://yt3.googleusercontent.com/ytc/demo_avatar=s176" },
+          { "field": "description", "value": "Engineering deep dives on local-first AI tools." },
+          { "field": "subscribers", "value": "30K subscribers" },
+          { "field": "url", "value": "https://www.youtube.com/channel/UC_opencli_yt_channel" },
+          { "field": "keywords", "value": "sqlite fastapi opencli" },
+          { "field": "---", "value": "--- Recent Videos ---" },
+          {
+            "field": "YT Routine 1: SQLite Indexes Explained",
+            "value": "08:15 | 1,000 views | 5 days ago | https://www.youtube.com/watch?v=yt_oc_v0001"
+          },
+          {
+            "field": "YT Routine 2: Reverse Proxy TLS Patterns",
+            "value": "10:42 | 1,000 views | 3 days ago | https://www.youtube.com/watch?v=yt_oc_v0002"
+          },
+          {
+            "field": "YT Routine 3: Zero-Cost Cron Automation",
+            "value": "09:05 | 1,000 views | 2 days ago | https://www.youtube.com/watch?v=yt_oc_v0003"
+          },
+          {
+            "field": "YT OpenCLI Viral Deep Dive",
+            "value": "14:20 | 25K views | 1 day ago | https://www.youtube.com/watch?v=yt_oc_vboom"
+          }
+        ]
+      },
+      "video_details": {
+        "yt_oc_v0001": {
+          "ok": true,
+          "data": [
+            { "field": "title", "value": "YT Routine 1: SQLite Indexes Explained" },
+            { "field": "channel", "value": "OpenCLI YT Lab" },
+            { "field": "channelId", "value": "UC_opencli_yt_channel" },
+            { "field": "videoId", "value": "yt_oc_v0001" },
+            { "field": "views", "value": "1000" },
+            { "field": "likes", "value": "0" },
+            { "field": "subscribers", "value": "30K subscribers" },
+            { "field": "duration", "value": "495s" },
+            { "field": "publishDate", "value": "2026-12-04" },
+            { "field": "isLive", "value": "false" },
+            { "field": "thumbnail", "value": "https://i.ytimg.com/vi/yt_oc_v0001/maxresdefault.jpg" }
+          ]
+        },
+        "yt_oc_v0002": {
+          "ok": true,
+          "data": [
+            { "field": "title", "value": "YT Routine 2: Reverse Proxy TLS Patterns" },
+            { "field": "channel", "value": "OpenCLI YT Lab" },
+            { "field": "channelId", "value": "UC_opencli_yt_channel" },
+            { "field": "videoId", "value": "yt_oc_v0002" },
+            { "field": "views", "value": "1000" },
+            { "field": "likes", "value": "" },
+            { "field": "subscribers", "value": "30K subscribers" },
+            { "field": "duration", "value": "642s" },
+            { "field": "publishDate", "value": "2026-12-06" },
+            { "field": "isLive", "value": "false" },
+            { "field": "thumbnail", "value": "https://i.ytimg.com/vi/yt_oc_v0002/maxresdefault.jpg" }
+          ]
+        },
+        "yt_oc_vboom": {
+          "ok": true,
+          "data": [
+            { "field": "title", "value": "YT OpenCLI Viral Deep Dive" },
+            { "field": "channel", "value": "OpenCLI YT Lab" },
+            { "field": "channelId", "value": "UC_opencli_yt_channel" },
+            { "field": "videoId", "value": "yt_oc_vboom" },
+            { "field": "views", "value": "26500" },
+            { "field": "likes", "value": "6.2K" },
+            { "field": "subscribers", "value": "30K subscribers" },
+            { "field": "duration", "value": "860s" },
+            { "field": "publishDate", "value": "2026-12-08" },
+            { "field": "isLive", "value": "false" },
+            { "field": "thumbnail", "value": "https://i.ytimg.com/vi/yt_oc_vboom/maxresdefault.jpg" }
+          ]
+        }
+      },
+      "transcripts": {
+        "yt_oc_vboom": {
+          "ok": true,
+          "data": [
+            { "timestamp": "0:00", "speaker": "", "text": "Welcome back to OpenCLI YT Lab." },
+            { "timestamp": "0:18", "speaker": "", "text": "Here is the exact 3-step scoring architecture." }
+          ]
+        }
+      }
+    }
+  ]
+}

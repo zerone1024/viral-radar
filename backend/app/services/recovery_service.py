@@ -4,27 +4,89 @@ import json
 import sqlite3
 from typing import Any
 
-from app.core.clock import Clock
+from app.core.clock import Clock, format_shanghai_iso
 from app.db.sqlite import SQLiteCoordinator
 
 
+class LedgerCorruptedError(RuntimeError):
+    """[P0-12] Raised when an existing `l1_daily_ledger:<YYYY-MM-DD>` record is unparseable or violates
+    mandatory financial schema invariants. Callers must halt paid L1 and preserve the raw DB record untouched.
+    """
+
+
+def _is_non_neg_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
+def validate_existing_l1_ledger_strict(raw_json: str, expected_date: str) -> dict[str, Any]:
+    """Strictly validate an existing persisted L1 daily ledger JSON string ([P0-12])."""
+    try:
+        data = json.loads(raw_json)
+    except Exception as exc:
+        raise LedgerCorruptedError(f"ledger_invalid_json:{expected_date}") from exc
+
+    if not isinstance(data, dict):
+        raise LedgerCorruptedError(f"ledger_not_json_object:{expected_date}")
+
+    required_keys = {
+        "date",
+        "usage_contract_violated",
+        "reconciliation_hold",
+        "reconciled_gap_pico_usd",
+        "completed_count",
+        "calls",
+    }
+    missing = required_keys - set(data.keys())
+    if missing:
+        raise LedgerCorruptedError(f"ledger_missing_required_fields:{sorted(missing)}")
+
+    if data.get("date") != expected_date:
+        raise LedgerCorruptedError(f"ledger_date_mismatch:{data.get('date')}!={expected_date}")
+    if not isinstance(data.get("usage_contract_violated"), bool):
+        raise LedgerCorruptedError("ledger_invalid_usage_contract_violated")
+    if not isinstance(data.get("reconciliation_hold"), bool):
+        raise LedgerCorruptedError("ledger_invalid_reconciliation_hold")
+    if not _is_non_neg_int(data.get("reconciled_gap_pico_usd")):
+        raise LedgerCorruptedError("ledger_invalid_reconciled_gap_pico_usd")
+    if not _is_non_neg_int(data.get("completed_count")):
+        raise LedgerCorruptedError("ledger_invalid_completed_count")
+
+    calls = data.get("calls")
+    if not isinstance(calls, list):
+        raise LedgerCorruptedError("ledger_calls_not_list")
+
+    for idx, call in enumerate(calls):
+        if not isinstance(call, dict):
+            raise LedgerCorruptedError(f"ledger_call_not_object:{idx}")
+        res_id = call.get("reservation_id")
+        if not isinstance(res_id, str) or not res_id.strip():
+            raise LedgerCorruptedError(f"ledger_call_missing_reservation_id:{idx}")
+        st = call.get("status")
+        if st not in ("reserved", "settled", "unconfirmed_settled"):
+            raise LedgerCorruptedError(f"ledger_call_invalid_status:{idx}:{st}")
+        if not _is_non_neg_int(call.get("reserved_max_cost_pico_usd")):
+            raise LedgerCorruptedError(f"ledger_call_invalid_reserved_pico:{idx}")
+        if not _is_non_neg_int(call.get("settled_cost_pico_usd")):
+            raise LedgerCorruptedError(f"ledger_call_invalid_settled_pico:{idx}")
+        if st == "unconfirmed_settled" and int(call["settled_cost_pico_usd"]) < int(call["reserved_max_cost_pico_usd"]):
+            raise LedgerCorruptedError(f"ledger_unconfirmed_settled_undercharged:{idx}")
+
+    comp_res = data.get("completed_reservations")
+    if comp_res is None:
+        data["completed_reservations"] = []
+    elif not isinstance(comp_res, list) or not all(isinstance(x, str) for x in comp_res):
+        raise LedgerCorruptedError("ledger_invalid_completed_reservations")
+
+    return data
+
+
 def load_or_init_l1_ledger_in_conn(conn: sqlite3.Connection, shanghai_date: str) -> dict[str, Any]:
+    """Load and strictly validate an existing daily ledger, or initialize a clean ledger ONLY when no row exists yet."""
     key = f"l1_daily_ledger:{shanghai_date}"
     row = conn.execute("SELECT value_json FROM app_settings WHERE key = ?", (key,)).fetchone()
-    if row:
-        try:
-            data = json.loads(row["value_json"])
-            if isinstance(data, dict):
-                data.setdefault("date", shanghai_date)
-                data.setdefault("usage_contract_violated", False)
-                data.setdefault("reconciliation_hold", False)
-                data.setdefault("reconciled_gap_pico_usd", 0)
-                data.setdefault("completed_count", 0)
-                data.setdefault("completed_reservations", [])
-                data.setdefault("calls", [])
-                return data
-        except Exception:
-            pass
+    if row is not None:
+        return validate_existing_l1_ledger_strict(str(row["value_json"]), shanghai_date)
+
     return {
         "date": shanghai_date,
         "usage_contract_violated": False,
@@ -46,17 +108,10 @@ def save_l1_ledger_in_conn(conn: sqlite3.Connection, shanghai_date: str, ledger:
 
 
 def run_startup_recovery(db: SQLiteCoordinator, clock: Clock) -> dict[str, int | bool]:
-    """Atomic single-transaction startup recovery coordinator executed BEFORE Scheduler and Workers start:
-    1. [P0-3] Detect backup_restore_guard.restored_unreconciled -> freeze today's paid L1 until next Shanghai 00:00
-       (persisted on today's ledger so same-day restarts remain frozen, while next day automatically unfreezes);
-    2. Convert all orphaned L1 `reserved` ledger calls across all dates into `unconfirmed_settled` (zero rollback)
-       and recover interrupted L1 `processing` queue rows;
-    3. Mark orphaned `scan_log.running` rows as `failed` to release scope deduplication locks;
-    4. Dual-table recovery for `transcripts.processing` & `analysis_queue(task_type='transcript', status='processing')`,
-       strictly preserving `source == 'manual'` transcripts.
-    """
+    """Atomic single-transaction startup recovery coordinator executed BEFORE Scheduler and Workers start."""
     summary: dict[str, int | bool] = {
         "restore_hold_activated": False,
+        "corrupted_ledgers_detected": 0,
         "l1_unconfirmed_settled": 0,
         "l1_queue_recovered": 0,
         "scans_recovered": 0,
@@ -64,8 +119,9 @@ def run_startup_recovery(db: SQLiteCoordinator, clock: Clock) -> dict[str, int |
     }
 
     with db.write_transaction() as conn:
-        now_iso = clock.now_shanghai_iso()
-        today = clock.today_shanghai_str()
+        now_dt = clock.now_shanghai()
+        now_iso = format_shanghai_iso(now_dt)
+        today = now_dt.strftime("%Y-%m-%d")
 
         # 1. [P0-3] Backup restore sentinel check -> freeze paid L1 for the entire current Shanghai day
         guard_row = conn.execute(
@@ -75,15 +131,19 @@ def run_startup_recovery(db: SQLiteCoordinator, clock: Clock) -> dict[str, int |
             try:
                 guard = json.loads(guard_row["value_json"])
             except Exception:
-                guard = {}
-            if isinstance(guard, dict) and bool(guard.get("restored_unreconciled")):
-                ledger = load_or_init_l1_ledger_in_conn(conn, today)
-                ledger["reconciliation_hold"] = True
-                ledger["restore_frozen_date"] = today
-                save_l1_ledger_in_conn(conn, today, ledger, now_iso)
+                guard = {"corrupted_guard": True, "restored_unreconciled": True}
+            if not isinstance(guard, dict):
+                guard = {"corrupted_guard": True, "restored_unreconciled": True}
+            if bool(guard.get("restored_unreconciled")):
+                try:
+                    ledger = load_or_init_l1_ledger_in_conn(conn, today)
+                    ledger["reconciliation_hold"] = True
+                    ledger["restore_frozen_date"] = today
+                    save_l1_ledger_in_conn(conn, today, ledger, now_iso)
+                except LedgerCorruptedError:
+                    # [P0-12] Preserve corrupted ledger raw bytes untouched; Stage A will fail-closed on corruption!
+                    summary["corrupted_ledgers_detected"] = int(summary["corrupted_ledgers_detected"]) + 1
 
-                # Consume the one-shot restore flag into frozen_shanghai_date so today stays frozen across restarts,
-                # while tomorrow (a new Shanghai date) starts unheld automatically without manual intervention.
                 guard["restored_unreconciled"] = False
                 guard["frozen_shanghai_date"] = today
                 conn.execute(
@@ -99,11 +159,12 @@ def run_startup_recovery(db: SQLiteCoordinator, clock: Clock) -> dict[str, int |
         for lrow in ledger_rows:
             date_part = str(lrow["key"]).split(":", 1)[1]
             try:
-                ledger_data = json.loads(lrow["value_json"])
-            except Exception:
+                ledger_data = validate_existing_l1_ledger_strict(str(lrow["value_json"]), date_part)
+            except LedgerCorruptedError:
+                # [P0-12] NEVER overwrite or reset a corrupted ledger row!
+                summary["corrupted_ledgers_detected"] = int(summary["corrupted_ledgers_detected"]) + 1
                 continue
-            if not isinstance(ledger_data, dict):
-                continue
+
             changed = False
             for call in ledger_data.get("calls", []):
                 if call.get("status") == "reserved":
@@ -193,7 +254,6 @@ def run_startup_recovery(db: SQLiteCoordinator, clock: Clock) -> dict[str, int |
                         )
             summary["transcripts_recovered"] = int(summary["transcripts_recovered"]) + 1
 
-        # Also recover any standalone `transcripts.status == 'processing'` without a processing queue row
         orphan_trs = conn.execute(
             "SELECT id, work_id, source FROM transcripts WHERE status = 'processing'"
         ).fetchall()

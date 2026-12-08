@@ -46,7 +46,7 @@ services:
       - L1_MODEL=${L1_MODEL:-deepseek-flash}
       - TRANSCRIPT_MODE=${TRANSCRIPT_MODE:-auto}
       - QUSHUIYIN_API_KEY=${QUSHUIYIN_API_KEY:-}
-      - QUSHUIYIN_API_URL=${QUSHUIYIN_API_URL:-https://api.qushuiyin.example/v1/parse}
+      - QUSHUIYIN_API_URL=${QUSHUIYIN_API_URL:-}
       - DASHSCOPE_API_KEY=${DASHSCOPE_API_KEY:-}
       - DASHSCOPE_BASE_URL=${DASHSCOPE_BASE_URL:-https://dashscope.aliyuncs.com/api/v1}
       - YTDLP_BIN=${YTDLP_BIN:-yt-dlp}

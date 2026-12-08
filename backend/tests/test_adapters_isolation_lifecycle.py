@@ -217,14 +217,14 @@ def test_ac17_official_tikhub_youtube_routes_and_same_id_isolation(make_client) 
         if "/uploads" in u:
             return httpx.Response(
                 200,
-                json={"data": {"upload_host": "https://oss.dashscope.example/upload", "upload_dir": "asr_tmp", "oss_access_key_id": "k", "signature": "s", "policy": "p"}},
+                json={"data": {"upload_host": "https://dashscope-file-mgr.oss-cn-beijing.aliyuncs.com/upload", "upload_dir": "asr_tmp", "oss_access_key_id": "k", "signature": "s", "policy": "p"}},
             )
         if "res.json" in u:
             return httpx.Response(
                 200,
                 json={"properties": {"original_duration_in_milliseconds": 45000}, "transcripts": [{"text": "百炼真实转写文本"}]},
             )
-        if "oss.dashscope.example" in u:
+        if "oss-cn-beijing.aliyuncs.com" in u:
             return httpx.Response(200)
         if "/services/audio/asr/transcription" in u:
             assert req.headers.get("X-DashScope-OssResourceResolve") == "enable"
@@ -232,7 +232,7 @@ def test_ac17_official_tikhub_youtube_routes_and_same_id_isolation(make_client) 
         if "/tasks/task_123" in u:
             return httpx.Response(
                 200,
-                json={"output": {"task_status": "SUCCEEDED", "results": [{"transcription_url": "https://oss.dashscope.example/res.json"}]}},
+                json={"output": {"task_status": "SUCCEEDED", "results": [{"transcription_url": "https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/res.json"}]}},
             )
         return httpx.Response(404)
 

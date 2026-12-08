@@ -184,19 +184,38 @@ class ScanService:
                     account=fetched.account,
                     posts=fetched.posts,
                     batch_observed_at=fetched.observed_at,
+                    expected_creator_id=int(creator["id"]),
+                    expected_creator_created_at=str(creator.get("created_at") or ""),
+                    require_creator_active=True,
                 )
-                success_count += 1
+                partial_errs = list(getattr(fetched, "partial_errors", None) or [])
+                if ing.get("skipped_deleted_or_inactive"):
+                    # [P0-08]: Creator was deleted, disabled, or demo-cleared while scan was in flight.
+                    # Zero writes occurred; skip cleanly without reviving deleted state.
+                    continue
+                if partial_errs:
+                    error_count += 1
+                    for pe in partial_errs:
+                        errors.append(
+                            {
+                                "creator_id": creator["id"],
+                                "platform": creator["platform"],
+                                "platform_id": creator["platform_id"],
+                                **(pe if isinstance(pe, dict) else {"error": str(pe)}),
+                            }
+                        )
+                if len(fetched.posts) > 0 or not partial_errs:
+                    success_count += 1
                 works_upserted += int(ing["works_upserted"])
                 booms_found += int(ing["booms_found"])
             except Exception as exc:
                 error_count += 1
-                redacted = self._redactor.redact_text(f"{type(exc).__name__}:{exc}")
                 errors.append(
                     {
                         "creator_id": creator["id"],
                         "platform": creator["platform"],
                         "platform_id": creator["platform_id"],
-                        "error": redacted,
+                        "error": f"{type(exc).__name__}:{exc}",
                     }
                 )
 
@@ -209,6 +228,7 @@ class ScanService:
         else:
             final_status = "failed"
 
+        safe_errors = self._redactor.redact_obj(errors)
         fin_iso = self._clock.now_shanghai_iso()
         with self._db.write_transaction() as conn:
             conn.execute(
@@ -220,7 +240,7 @@ class ScanService:
                     error_count,
                     works_upserted,
                     booms_found,
-                    json.dumps(errors, ensure_ascii=False),
+                    json.dumps(safe_errors, ensure_ascii=False),
                     fin_iso,
                     scan_id,
                 ),

@@ -7,7 +7,7 @@ import ConfirmDangerModal from '../components/ConfirmDangerModal.vue'
 const view = ref<SettingsViewResponse | null>(null)
 const loading = ref(true)
 const saving = ref(false)
-const confirmPricing = ref(true)
+const confirmingPricing = ref(false)
 const toast = ref('')
 
 const clearPreview = ref<{
@@ -40,12 +40,20 @@ async function handleSaveSettings() {
   saving.value = true
   try {
     const cfg = view.value.config
+    // [P0-01]: General settings save NEVER sets confirm_active_pricing and NEVER confirms an unconfirmed target!
     view.value = await apiClient.updateSettings({
       scan_schedule: cfg.scan_schedule,
       scoring: cfg.scoring,
       l1: {
-        ...cfg.l1,
-        confirm_active_pricing: confirmPricing.value,
+        daily_budget_usd: cfg.l1.daily_budget_usd,
+        daily_max_count: cfg.l1.daily_max_count,
+        base_url: cfg.l1.base_url,
+        model: cfg.l1.model,
+        pricing_mode: cfg.l1.pricing_mode,
+        price_in_per_1m: cfg.l1.price_in_per_1m,
+        price_out_per_1m: cfg.l1.price_out_per_1m,
+        fixed_call_cost_usd: cfg.l1.fixed_call_cost_usd,
+        max_output_tokens: cfg.l1.max_output_tokens,
       },
       l2: cfg.l2,
     })
@@ -54,6 +62,28 @@ async function handleSaveSettings() {
     notify(`保存失败 (${err?.status || ''}): ${err?.message}`)
   } finally {
     saving.value = false
+  }
+}
+
+async function handleConfirmL1Pricing() {
+  if (!view.value) return
+  confirmingPricing.value = true
+  try {
+    const cfg = view.value.config
+    const eff = view.value.effective_l1_target
+    view.value = await apiClient.confirmL1Pricing({
+      base_url: eff.base_url_overridden_by_env ? eff.base_url : cfg.l1.base_url || eff.base_url,
+      model: eff.model_overridden_by_env ? eff.model : cfg.l1.model || eff.model,
+      pricing_mode: cfg.l1.pricing_mode,
+      price_in_per_1m: cfg.l1.price_in_per_1m,
+      price_out_per_1m: cfg.l1.price_out_per_1m,
+      fixed_call_cost_usd: cfg.l1.fixed_call_cost_usd,
+    })
+    notify('已单独确认并绑定当前生效 L1 网关与费率')
+  } catch (err: any) {
+    notify(`费率确认失败 (${err?.status || ''}): ${err?.message}`)
+  } finally {
+    confirmingPricing.value = false
   }
 }
 
@@ -129,6 +159,19 @@ onMounted(loadSettings)
     <div v-if="toast" class="px-4 py-2.5 rounded-xl bg-zinc-900 text-white text-xs">{{ toast }}</div>
 
     <template v-if="view">
+      <!-- [P0-12] Corrupted Ledger Circuit-Breaker Banner -->
+      <div
+        v-if="view.l1_today_ledger.ledger_corrupted"
+        class="p-4 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-900 space-y-1"
+      >
+        <div class="font-semibold">今日 L1 财务账本校验异常（已自动熔断暂停付费调用）</div>
+        <p>
+          检测到今日（{{ view.l1_today_ledger.date }}）账本记录结构或金额字段损坏（{{
+            view.l1_today_ledger.ledger_corruption_reason || 'unknown'
+          }}）。系统已保留原始账本现场并阻断当日一切新付费 L1 派发，绝不退回零余额。
+        </p>
+      </div>
+
       <!-- [P0-3] Restore Hold Security Banner -->
       <div
         v-if="view.l1_today_ledger.reconciliation_hold"
@@ -292,7 +335,7 @@ onMounted(loadSettings)
           </span>
         </div>
 
-        <div class="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
+        <div class="grid grid-cols-1 sm:grid-cols-4 gap-4 text-xs">
           <div>
             <label class="block text-zinc-500 mb-1">L1 每日美元硬上限 (USD)</label>
             <input
@@ -308,6 +351,16 @@ onMounted(loadSettings)
               type="number"
               min="1"
               class="w-full px-3 py-2 rounded-lg border border-zinc-200"
+            />
+          </div>
+          <div>
+            <label class="block text-zinc-500 mb-1">单次最大输出 Token (上限 512)</label>
+            <input
+              v-model.number="view.config.l1.max_output_tokens"
+              type="number"
+              min="1"
+              max="512"
+              class="w-full px-3 py-2 rounded-lg border border-zinc-200 font-mono"
             />
           </div>
           <div>
@@ -349,13 +402,47 @@ onMounted(loadSettings)
               class="w-full px-3 py-2 rounded-lg border border-zinc-200 font-mono"
             />
           </div>
+        </div>
 
-          <div class="flex items-end pb-2">
-            <label class="inline-flex items-center gap-2 cursor-pointer text-zinc-700">
-              <input v-model="confirmPricing" type="checkbox" class="rounded border-zinc-300" />
-              <span>确认绑定当前端点 ({{ view.effective_l1_target.model }}) 费率</span>
-            </label>
+        <!-- [P0-01] Dedicated Effective Target & Explicit Pricing Confirmation Panel -->
+        <div class="rounded-xl bg-zinc-50 border border-zinc-200/80 p-4 flex items-center justify-between flex-wrap gap-4 text-xs">
+          <div class="space-y-1">
+            <div class="flex items-center gap-2 flex-wrap">
+              <span class="font-semibold text-zinc-900">当前生效 L1 网关与费率绑定状态</span>
+              <span
+                class="px-2 py-0.5 rounded font-medium"
+                :class="
+                  view.effective_l1_target.pricing_confirmed
+                    ? 'bg-zinc-900 text-white'
+                    : 'bg-amber-100 text-amber-900 border border-amber-300'
+                "
+              >
+                {{ view.effective_l1_target.pricing_confirmed ? '已确认生效' : '待单独确认（付费 L1 已暂停）' }}
+              </span>
+            </div>
+            <div class="text-zinc-600 font-mono">
+              生效端点：{{ view.effective_l1_target.base_url }} · 模型：{{ view.effective_l1_target.model }} ·
+              <template v-if="view.config.l1.pricing_mode === 'token'">
+                费率：In ${{ view.config.l1.price_in_per_1m || '未填' }}/1M · Out ${{ view.config.l1.price_out_per_1m || '未填' }}/1M
+              </template>
+              <template v-else>
+                固定单次费率：${{ view.config.l1.fixed_call_cost_usd || '未填' }}
+              </template>
+            </div>
+            <p class="text-[11px] text-zinc-400">
+              普通「保存全部设置」不会自动确认新环境网关的费率；切换端点、模型或单价后，请核对上方参数并点击右侧按钮单独确认绑定。
+            </p>
           </div>
+
+          <button
+            type="button"
+            data-testid="confirm-l1-pricing-btn"
+            class="px-3.5 py-2 rounded-lg border border-zinc-900 bg-white text-zinc-900 font-medium hover:bg-zinc-900 hover:text-white transition-colors disabled:opacity-50"
+            :disabled="confirmingPricing"
+            @click="handleConfirmL1Pricing"
+          >
+            {{ confirmingPricing ? '确认中...' : '单独确认绑定当前端点与费率' }}
+          </button>
         </div>
 
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-3 border-t border-zinc-100 text-xs">

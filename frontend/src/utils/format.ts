@@ -75,3 +75,42 @@ export function tierLabel(tier: string | null | undefined): string {
       return '未定层'
   }
 }
+
+const PLATFORM_ALLOWED_DOMAINS: Record<Platform, readonly string[]> = {
+  douyin: ['douyin.com', 'iesdouyin.com'],
+  xhs: ['xiaohongshu.com', 'xhscdn.com', 'xhslink.com'],
+  youtube: ['youtube.com', 'youtu.be'],
+}
+
+function isBareIpLiteral(host: string): boolean {
+  const clean = host.replace(/^\[|\]$/g, '')
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(clean)) return true
+  if (clean.includes(':')) return true
+  return false
+}
+
+/**
+ * [P1-06] Validate that a work URL uses http/https without embedded credentials
+ * and belongs strictly to the platform's public domain whitelist before rendering an `<a href>`.
+ */
+export function isSafePlatformWorkUrl(
+  platform: Platform | string,
+  rawUrl: string | null | undefined
+): boolean {
+  if (!rawUrl || typeof rawUrl !== 'string') return false
+  const trimmed = rawUrl.trim()
+  if (!trimmed) return false
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return false
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+  if (parsed.username || parsed.password) return false
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, '')
+  if (!host || host === 'localhost' || isBareIpLiteral(host)) return false
+  const allowed = PLATFORM_ALLOWED_DOMAINS[platform as Platform]
+  if (!allowed) return false
+  return allowed.some((dom) => host === dom || host.endsWith(`.${dom}`))
+}

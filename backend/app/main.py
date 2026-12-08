@@ -51,7 +51,12 @@ class ServiceContainer:
         self.db = SQLiteCoordinator(self.config.db_path, clock=self.clock)
         self.media_fetcher = media_fetcher or SafeMediaFetcher()
 
-        self.settings_service = SettingsService(self.db, self.config, self.clock)
+        self.settings_service = SettingsService(
+            self.db,
+            self.config,
+            self.clock,
+            redactor=self.redactor,
+        )
         self.ingestion_service = IngestionService(self.db, self.clock)
         self.scan_service = ScanService(
             self.db,
@@ -219,4 +224,3 @@ def __getattr__(name: str) -> Any:
             _default_app = create_app()
         return _default_app
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-

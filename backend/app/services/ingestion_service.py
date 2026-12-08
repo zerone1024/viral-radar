@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime
 import json
 import sqlite3
 from typing import Any, Sequence
@@ -29,12 +30,13 @@ def enqueue_or_promote_manual_task_in_tx(
     priority_grade: str,
     work_create_time: int,
     force_overwrite: bool = False,
+    now_iso_override: str | None = None,
 ) -> dict[str, Any]:
     """Atomically promote an existing auto `pending` queue row to `enqueue_source='manual'`
     (preventing unique active index conflicts and preventing downgrade cancellation),
     or insert a new `manual` pending row.
     """
-    now_iso = clock.now_shanghai_iso()
+    now_iso = now_iso_override or clock.now_shanghai_iso()
     eff_grade = priority_grade if priority_grade in ("T3", "T2", "T1") else "T1"
     p_rank = max(1, grade_rank(eff_grade))
 
@@ -271,16 +273,138 @@ class IngestionService:
         self._db = db
         self._clock = clock
 
-    def is_batch_already_processed(self, is_demo: int, batch_id: str | None) -> int | None:
-        if not batch_id:
+    def is_batch_already_processed(
+        self,
+        is_demo: int,
+        batch_id: str | None,
+        *,
+        scope: str | None = None,
+    ) -> int | None:
+        if not batch_id or not batch_id.strip():
             return None
         with self._db.read_connection() as conn:
-            row = conn.execute(
-                "SELECT id FROM scan_log WHERE is_demo_domain = ? AND external_batch_id = ? "
-                "AND status IN ('completed', 'completed_with_errors') LIMIT 1",
-                (int(is_demo), batch_id.strip()),
-            ).fetchone()
+            if scope:
+                row = conn.execute(
+                    "SELECT id FROM scan_log "
+                    "WHERE COALESCE(is_demo_domain, -1) = ? AND scope = ? AND external_batch_id = ? "
+                    "  AND status IN ('pending', 'running', 'completed') "
+                    "ORDER BY id DESC LIMIT 1",
+                    (int(is_demo), scope, batch_id.strip()),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT id FROM scan_log WHERE COALESCE(is_demo_domain, -1) = ? AND external_batch_id = ? "
+                    "AND status IN ('pending', 'running', 'completed') ORDER BY id DESC LIMIT 1",
+                    (int(is_demo), batch_id.strip()),
+                ).fetchone()
             return int(row["id"]) if row else None
+
+    def claim_batch_in_tx(
+        self,
+        *,
+        is_demo: int,
+        scope: str,
+        trigger_type: str,
+        collector_mode: str,
+        batch_id: str | None,
+        total_creators: int,
+    ) -> dict[str, Any]:
+        """Atomically claim an import/sync batch inside one short write transaction ([P1-01], [P0-07]).
+        Active (`pending`|`running`) and `completed` batches are deduplicated per `(is_demo, scope, batch_id)`,
+        while `failed` or `completed_with_errors` historical rows allow clean idempotent retry ([P1-02]).
+        """
+        clean_batch_id = batch_id.strip() if (batch_id and batch_id.strip()) else None
+        with self._db.write_transaction() as conn:
+            now_iso = self._clock.now_shanghai_iso()
+            if clean_batch_id is not None:
+                existing = conn.execute(
+                    "SELECT id, status FROM scan_log "
+                    "WHERE COALESCE(is_demo_domain, -1) = ? AND scope = ? AND external_batch_id = ? "
+                    "  AND status IN ('pending', 'running', 'completed') "
+                    "ORDER BY id DESC LIMIT 1",
+                    (int(is_demo), scope, clean_batch_id),
+                ).fetchone()
+                if existing is not None:
+                    return {
+                        "claimed": False,
+                        "scan_id": int(existing["id"]),
+                        "status": str(existing["status"]),
+                        "deduplicated_batch": True,
+                    }
+            try:
+                cur = conn.execute(
+                    "INSERT INTO scan_log("
+                    "scope, trigger_type, collector_mode, is_demo_domain, external_batch_id, "
+                    "status, total_creators, started_at, created_at"
+                    ") VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?)",
+                    (
+                        scope,
+                        trigger_type,
+                        collector_mode,
+                        int(is_demo),
+                        clean_batch_id,
+                        int(total_creators),
+                        now_iso,
+                        now_iso,
+                    ),
+                )
+            except sqlite3.IntegrityError:
+                existing = conn.execute(
+                    "SELECT id, status FROM scan_log "
+                    "WHERE COALESCE(is_demo_domain, -1) = ? AND scope = ? AND external_batch_id = ? "
+                    "  AND status IN ('pending', 'running', 'completed') "
+                    "ORDER BY id DESC LIMIT 1",
+                    (int(is_demo), scope, clean_batch_id),
+                ).fetchone()
+                return {
+                    "claimed": False,
+                    "scan_id": int(existing["id"]) if existing else 0,
+                    "status": str(existing["status"]) if existing else "running",
+                    "deduplicated_batch": True,
+                }
+            return {
+                "claimed": True,
+                "scan_id": int(cur.lastrowid),
+                "status": "running",
+                "deduplicated_batch": False,
+            }
+
+    def finalize_batch_scan_log(
+        self,
+        *,
+        scan_id: int,
+        total_items: int,
+        success_count: int,
+        error_count: int,
+        works_upserted: int,
+        booms_found: int,
+        errors: list[dict[str, Any]],
+        redactor: Any | None = None,
+    ) -> str:
+        if total_items == 0 or error_count == 0:
+            final_status = "completed"
+        elif success_count > 0:
+            final_status = "completed_with_errors"
+        else:
+            final_status = "failed"
+        safe_errors = redactor.redact_obj(errors) if redactor is not None else errors
+        with self._db.write_transaction() as conn:
+            fin_iso = self._clock.now_shanghai_iso()
+            conn.execute(
+                "UPDATE scan_log SET status = ?, success_count = ?, error_count = ?, "
+                "works_upserted = ?, booms_found = ?, error_details_json = ?, finished_at = ? WHERE id = ?",
+                (
+                    final_status,
+                    int(success_count),
+                    int(error_count),
+                    int(works_upserted),
+                    int(booms_found),
+                    json.dumps(safe_errors, ensure_ascii=False),
+                    fin_iso,
+                    int(scan_id),
+                ),
+            )
+        return final_status
 
     def ingest_creator_batch(
         self,
@@ -294,13 +418,16 @@ class IngestionService:
         batch_id: str | None = None,
         post_observed_overrides: dict[str, str] | None = None,
         post_transcripts: dict[str, str] | None = None,
+        expected_creator_id: int | None = None,
+        expected_creator_created_at: str | None = None,
+        require_creator_active: bool = False,
     ) -> dict[str, Any]:
         """Execute two-phase upsert + scoring + evidence freezing for a single creator inside one short transaction."""
-        now_iso = self._clock.now_shanghai_iso()
-        creator_obs = normalize_observed_at(batch_observed_at, now_iso)
-        creator_snap_date = shanghai_date_from_iso(creator_obs)
-
         with self._db.write_transaction() as conn:
+            now_iso = self._clock.now_shanghai_iso()
+            creator_obs = normalize_observed_at(batch_observed_at, now_iso)
+            creator_snap_date = shanghai_date_from_iso(creator_obs)
+
             sys_cfg = load_system_config_in_conn(conn)
             scoring_cfg = sys_cfg["scoring"]
             tiers_cfg = scoring_cfg["tiers"]
@@ -309,17 +436,54 @@ class IngestionService:
             window = int(scoring_cfg["baseline_window"])
             l2_min_grade = sys_cfg["l2"]["auto_enqueue_min_grade"]
 
-            # --- Phase 1A: Upsert Creator with NULL-watermark first-scan support ---
+            # --- Phase 1A: Upsert Creator with NULL-watermark first-scan support & [P0-08] identity/version guard ---
             existing_creator = conn.execute(
                 "SELECT * FROM creators WHERE is_demo = ? AND platform = ? AND platform_id = ?",
                 (int(is_demo), platform, platform_id),
             ).fetchone()
+
+            if expected_creator_id is not None:
+                # [P0-08]: Scheduled/manual background scan writeback MUST verify the claimed creator
+                # still exists with the exact claimed ID, creation timestamp, and active state.
+                if existing_creator is None:
+                    return {
+                        "creator_id": None,
+                        "works_upserted": 0,
+                        "skipped_stale": 0,
+                        "booms_found": 0,
+                        "skipped_deleted_or_inactive": True,
+                    }
+                if int(existing_creator["id"]) != int(expected_creator_id):
+                    return {
+                        "creator_id": None,
+                        "works_upserted": 0,
+                        "skipped_stale": 0,
+                        "booms_found": 0,
+                        "skipped_deleted_or_inactive": True,
+                    }
+                if expected_creator_created_at and str(existing_creator["created_at"]) != str(expected_creator_created_at):
+                    return {
+                        "creator_id": None,
+                        "works_upserted": 0,
+                        "skipped_stale": 0,
+                        "booms_found": 0,
+                        "skipped_deleted_or_inactive": True,
+                    }
+                if require_creator_active and int(existing_creator["is_active"]) != 1:
+                    return {
+                        "creator_id": int(existing_creator["id"]),
+                        "works_upserted": 0,
+                        "skipped_stale": 0,
+                        "booms_found": 0,
+                        "skipped_deleted_or_inactive": True,
+                    }
 
             incoming_followers = None if account.followers is None else max(0, int(account.followers))
 
             if existing_creator is None:
                 eff_followers = incoming_followers if incoming_followers is not None else 0
                 c_tier, _ = tier_of(eff_followers, tiers_cfg)
+                initial_obs = creator_obs if incoming_followers is not None else None
                 cur = conn.execute(
                     "INSERT INTO creators("
                     "is_demo, platform, platform_id, name, avatar_url, profile_url, "
@@ -335,52 +499,74 @@ class IngestionService:
                         eff_followers,
                         c_tier,
                         now_iso,
-                        creator_obs,
+                        initial_obs,
                         now_iso,
                         now_iso,
                     ),
                 )
                 creator_id = int(cur.lastrowid)
-                creator_updated = True
+                creator_updated = incoming_followers is not None
             else:
                 creator_id = int(existing_creator["id"])
-                eff_followers = (
-                    incoming_followers if incoming_followers is not None else int(existing_creator["followers"])
-                )
-                c_tier, _ = tier_of(eff_followers, tiers_cfg)
-                # Strict monotonic update: NULL last_observed_at is treated as valid first observation!
-                upd_cur = conn.execute(
-                    "UPDATE creators "
-                    "SET name = COALESCE(NULLIF(?, ''), name), "
-                    "    avatar_url = COALESCE(NULLIF(?, ''), avatar_url), "
-                    "    profile_url = COALESCE(NULLIF(?, ''), profile_url), "
-                    "    followers = ?, "
-                    "    tier = ?, "
-                    "    last_scanned_at = ?, "
-                    "    last_observed_at = ?, "
-                    "    updated_at = ? "
-                    "WHERE id = ? AND (last_observed_at IS NULL OR ? > last_observed_at)",
-                    (
-                        account.name,
-                        account.avatar_url,
-                        account.profile_url,
-                        eff_followers,
-                        c_tier,
-                        now_iso,
-                        creator_obs,
-                        now_iso,
-                        creator_id,
-                        creator_obs,
-                    ),
-                )
-                creator_updated = upd_cur.rowcount > 0
-                if not creator_updated:
-                    # Stale observation for creator: retain current followers
+                if incoming_followers is None:
+                    # [P0-05]: Followers unknown (e.g. XHS user or Douyin user-videos without matching profile).
+                    # Never overwrite existing valid followers with 0 and never advance follower observation watermark!
                     eff_followers = int(existing_creator["followers"])
                     c_tier = existing_creator["tier"]
-                    conn.execute("UPDATE creators SET last_scanned_at = ? WHERE id = ?", (now_iso, creator_id))
+                    conn.execute(
+                        "UPDATE creators "
+                        "SET name = COALESCE(NULLIF(?, ''), name), "
+                        "    avatar_url = COALESCE(NULLIF(?, ''), avatar_url), "
+                        "    profile_url = COALESCE(NULLIF(?, ''), profile_url), "
+                        "    last_scanned_at = ?, "
+                        "    updated_at = ? "
+                        "WHERE id = ?",
+                        (
+                            account.name,
+                            account.avatar_url,
+                            account.profile_url,
+                            now_iso,
+                            now_iso,
+                            creator_id,
+                        ),
+                    )
+                    creator_updated = False
+                else:
+                    eff_followers = incoming_followers
+                    c_tier, _ = tier_of(eff_followers, tiers_cfg)
+                    # Strict monotonic update: NULL last_observed_at is treated as valid first observation!
+                    upd_cur = conn.execute(
+                        "UPDATE creators "
+                        "SET name = COALESCE(NULLIF(?, ''), name), "
+                        "    avatar_url = COALESCE(NULLIF(?, ''), avatar_url), "
+                        "    profile_url = COALESCE(NULLIF(?, ''), profile_url), "
+                        "    followers = ?, "
+                        "    tier = ?, "
+                        "    last_scanned_at = ?, "
+                        "    last_observed_at = ?, "
+                        "    updated_at = ? "
+                        "WHERE id = ? AND (last_observed_at IS NULL OR ? > last_observed_at)",
+                        (
+                            account.name,
+                            account.avatar_url,
+                            account.profile_url,
+                            eff_followers,
+                            c_tier,
+                            now_iso,
+                            creator_obs,
+                            now_iso,
+                            creator_id,
+                            creator_obs,
+                        ),
+                    )
+                    creator_updated = upd_cur.rowcount > 0
+                    if not creator_updated:
+                        # Stale observation for creator: retain current followers
+                        eff_followers = int(existing_creator["followers"])
+                        c_tier = existing_creator["tier"]
+                        conn.execute("UPDATE creators SET last_scanned_at = ? WHERE id = ?", (now_iso, creator_id))
 
-            # Monotonic daily creator_snapshots upsert
+            # Monotonic daily creator_snapshots upsert when follower count was actually observed
             if creator_updated:
                 conn.execute(
                     "INSERT INTO creator_snapshots(creator_id, snapshot_date, followers, tier, observed_at, created_at, updated_at) "
@@ -410,7 +596,7 @@ class IngestionService:
                     (int(is_demo), platform, post.id),
                 ).fetchone()
 
-                clamped_likes = max(0, int(post.likes or 0))
+                incoming_likes = None if post.likes is None else max(0, int(post.likes))
                 clamped_comments = max(0, int(post.comments or 0))
                 clamped_collects = max(0, int(post.collects or 0))
                 clamped_shares = max(0, int(post.shares or 0))
@@ -433,7 +619,11 @@ class IngestionService:
                         and existing_work["frozen_metric_name"] == "views"
                         and clamped_views is None
                     )
-                    stored_views = existing_work["views"] if incoming_views_missing_on_frozen else clamped_views
+                    stored_views = existing_work["views"] if clamped_views is None else clamped_views
+                    stored_likes = (
+                        int(existing_work["likes"]) if incoming_likes is None else incoming_likes
+                    )
+                    upd_ctime = int(post.create_time) if (post.create_time is not None and int(post.create_time) > 0) else 0
 
                     conn.execute(
                         "UPDATE works SET "
@@ -455,13 +645,13 @@ class IngestionService:
                             post.title,
                             post.title,
                             post.content_type,
-                            int(post.create_time or 0),
-                            int(post.create_time or 0),
+                            upd_ctime,
+                            upd_ctime,
                             post.cover_url,
                             post.cover_url,
                             post.work_url,
                             post.work_url,
-                            clamped_likes,
+                            stored_likes,
                             clamped_comments,
                             clamped_collects,
                             clamped_shares,
@@ -475,6 +665,11 @@ class IngestionService:
                     touched_work_records.append((work_id, post_obs, incoming_views_missing_on_frozen))
                 else:
                     new_work_id = self._db.allocate_next_work_id(conn)
+                    if post.create_time is None:
+                        init_ctime = max(0, int(datetime.fromisoformat(post_obs).timestamp()))
+                    else:
+                        init_ctime = max(0, int(post.create_time))
+                    init_likes = 0 if incoming_likes is None else incoming_likes
                     conn.execute(
                         "INSERT INTO works("
                         "id, is_demo, is_protected_asset, creator_id, platform, platform_work_id, "
@@ -492,10 +687,10 @@ class IngestionService:
                             platform_id,
                             post.title or "",
                             post.content_type or "视频",
-                            max(0, int(post.create_time or 0)),
+                            init_ctime,
                             post.cover_url or "",
                             post.work_url or "",
-                            clamped_likes,
+                            init_likes,
                             clamped_comments,
                             clamped_collects,
                             clamped_shares,

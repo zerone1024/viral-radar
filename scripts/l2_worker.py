@@ -9,11 +9,46 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from pathlib import Path
+import ssl
 import subprocess
 import sys
 import urllib.error
 import urllib.request
 from typing import Any
+
+
+def _load_dotenv_file(env_path: str | None) -> None:
+    """Load simple KEY=VALUE pairs from an env file into os.environ (without shell evaluation) ([P1-07])."""
+    if not env_path:
+        return
+    p = Path(env_path)
+    if not p.is_file():
+        return
+    for raw_line in p.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        key = k.strip()
+        val = v.strip()
+        if len(val) >= 2 and ((val[0] == val[-1] == '"') or (val[0] == val[-1] == "'")):
+            val = val[1:-1]
+        if key and key not in os.environ:
+            os.environ[key] = val
+
+
+def _build_ssl_context(ca_cert_path: str | None) -> ssl.SSLContext | None:
+    if not ca_cert_path:
+        return None
+    p = Path(ca_cert_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"CA certificate file not found: {ca_cert_path}")
+    return ssl.create_default_context(cafile=str(p))
 
 
 def _redact(text: str, secrets: list[str]) -> str:
@@ -29,6 +64,7 @@ def _http_json(
     token: str,
     payload: dict[str, Any] | None = None,
     timeout: float = 45.0,
+    ssl_context: ssl.SSLContext | None = None,
 ) -> tuple[int, dict[str, Any]]:
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else b"{}"
     req = urllib.request.Request(
@@ -39,11 +75,11 @@ def _http_json(
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
             "Accept": "application/json",
-            "User-Agent": "ViralRadar-L2Worker/1.0",
+            "User-Agent": "ViralRadar-L2Worker/1.1",
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=ssl_context) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             return resp.status, (json.loads(raw) if raw.strip() else {})
     except urllib.error.HTTPError as exc:
@@ -184,17 +220,26 @@ def _resolve_secret(raw_arg: str, default_env: str) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Viral Radar Reference L2 Deep Analysis Worker CLI")
-    parser.add_argument("--api-base", default=os.environ.get("VIRAL_RADAR_SERVER", "http://127.0.0.1:8000"))
+    parser.add_argument("--env-file", default=None, help="Optional .env file to load before reading environment variables")
+    parser.add_argument("--api-base", default=None, help="Viral Radar gateway URL (e.g. https://localhost:8443 for Mode A, http://127.0.0.1:8080 for Mode C)")
+    parser.add_argument("--ca-cert", default=None, help="Optional trusted CA certificate PEM path (e.g. Mode A Caddy root.crt)")
     parser.add_argument("--token", default="env:WORKER_API_TOKEN", help="Bearer token or env:VAR_NAME")
     parser.add_argument("--worker-id", default="local-ref-l2-worker")
     parser.add_argument("--mode", choices=["mock", "api", "cmd"], default="mock")
     parser.add_argument("--limit", type=int, default=2)
     parser.add_argument("--auto-create-sop", action="store_true")
-    parser.add_argument("--llm-base-url", default=os.environ.get("L2_LLM_BASE_URL", "https://api.openai.com/v1"))
+    parser.add_argument("--llm-base-url", default=None)
     parser.add_argument("--llm-api-key", default="env:L2_LLM_API_KEY")
-    parser.add_argument("--llm-model", default=os.environ.get("L2_LLM_MODEL", "gpt-4o"))
+    parser.add_argument("--llm-model", default=None)
     parser.add_argument("--cmd-bin", action="append", default=[], help="Command argv element for --mode cmd (repeatable, shell=False)")
     args = parser.parse_args(argv)
+
+    _load_dotenv_file(args.env_file)
+
+    api_base = (args.api_base or os.environ.get("VIRAL_RADAR_SERVER") or "https://localhost:8443").strip()
+    ca_cert = (args.ca_cert or os.environ.get("VIRAL_RADAR_CA_CERT") or "").strip() or None
+    llm_base_url = (args.llm_base_url or os.environ.get("L2_LLM_BASE_URL") or "https://api.openai.com/v1").strip()
+    llm_model = (args.llm_model or os.environ.get("L2_LLM_MODEL") or "gpt-4o").strip()
 
     worker_token = _resolve_secret(args.token, "WORKER_API_TOKEN")
     llm_key = _resolve_secret(args.llm_api_key, "L2_LLM_API_KEY") or os.environ.get("LLM_API_KEY", "").strip()
@@ -204,18 +249,27 @@ def main(argv: list[str] | None = None) -> int:
         os.environ.get("TIKHUB_API_KEY", ""),
         os.environ.get("DEEPSEEK_API_KEY", ""),
         os.environ.get("BASIC_AUTH_PASS", ""),
+        os.environ.get("BASIC_AUTH_HASH", ""),
     ]
 
     if not worker_token:
         sys.stderr.write("ERROR: WORKER_API_TOKEN is not configured.\n")
         return 2
 
-    base = args.api_base.rstrip("/")
+    try:
+        ssl_ctx = _build_ssl_context(ca_cert) if api_base.lower().startswith("https://") else None
+    except Exception as exc:
+        sys.stderr.write(_redact(f"ERROR: invalid --ca-cert configuration: {exc}\n", secrets_to_redact))
+        return 2
+
+    http_kwargs: dict[str, Any] = {"ssl_context": ssl_ctx} if ssl_ctx is not None else {}
+    base = api_base.rstrip("/")
     status_code, claim_resp = _http_json(
         "POST",
         f"{base}/api/v1/worker/l2/claim",
         worker_token,
         {"worker_id": args.worker_id, "limit": max(1, args.limit)},
+        **http_kwargs,
     )
     if status_code != 200:
         sys.stderr.write(
@@ -237,7 +291,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.mode == "mock":
                 result = _run_mock_analysis(task)
             elif args.mode == "api":
-                result = _run_api_analysis(task, args.llm_base_url, llm_key, args.llm_model)
+                result = _run_api_analysis(task, llm_base_url, llm_key, llm_model)
             else:
                 result = _run_cmd_analysis(task, args.cmd_bin)
 
@@ -260,6 +314,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"{base}/api/v1/worker/l2/{qid}/submit",
                 worker_token,
                 submit_body,
+                **http_kwargs,
             )
             if sub_code == 200:
                 completed += 1
@@ -276,6 +331,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"{base}/api/v1/worker/l2/{qid}/fail",
                 worker_token,
                 {"lease_token": lease_token, "error_message": safe_err[:500]},
+                **http_kwargs,
             )
             sys.stderr.write(f"WARN: task queue_id={qid} failed: {safe_err}\n")
 

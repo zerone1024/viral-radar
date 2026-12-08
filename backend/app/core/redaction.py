@@ -10,10 +10,15 @@ from app.core.config import AppConfig
 
 _AUTH_BEARER_RE = re.compile(r"(Authorization\s*[:=]\s*Bearer\s+)([^\s\"',;]+)", re.IGNORECASE)
 _AUTH_BASIC_RE = re.compile(r"(Authorization\s*[:=]\s*Basic\s+)([^\s\"',;]+)", re.IGNORECASE)
+_URL_USERINFO_RE = re.compile(r"(https?://)([^/\s@]+@)", re.IGNORECASE)
+_URL_SENSITIVE_QS_RE = re.compile(
+    r"([?&](?:api_key|apikey|key|token|access_token|secret|password|auth|sig|signature)=)([^&\s\"'#]+)",
+    re.IGNORECASE,
+)
 
 
 class SecretRedactor:
-    """Scrubs sensitive credentials from logs, API error payloads, and DB error columns."""
+    """Scrubs sensitive credentials from logs, API responses, and DB error columns ([P0-11])."""
 
     def __init__(self, config: AppConfig | None = None) -> None:
         self._config = config
@@ -44,6 +49,8 @@ class SecretRedactor:
         out = str(text)
         out = _AUTH_BEARER_RE.sub(r"\1[REDACTED]", out)
         out = _AUTH_BASIC_RE.sub(r"\1[REDACTED]", out)
+        out = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", out)
+        out = _URL_SENSITIVE_QS_RE.sub(r"\1[REDACTED]", out)
         for secret in self._tokens_to_scrub():
             if secret in out:
                 out = out.replace(secret, "[REDACTED]")

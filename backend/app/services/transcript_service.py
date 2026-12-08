@@ -246,17 +246,17 @@ class TranscriptService:
                 extracted = self._mock.extract(platform, work_url, title)
             elif mode == "auto":
                 if platform in ("douyin", "xhs"):
-                    if self._config.qushuiyin_api_key and self._config.dashscope_api_key:
-                        extracted = self._get_douyin_xhs_extractor().extract(platform, work_url, title)
-                    elif is_demo == 1:
-                        extracted = self._mock.extract(platform, work_url, title)
+                    if self._douyin_xhs is not None:
+                        # Explicit test double / pre-wired extractor provided
+                        extracted = self._douyin_xhs.extract(platform, work_url, title)
                     else:
-                        missing = []
-                        if not self._config.qushuiyin_api_key:
-                            missing.append("QUSHUIYIN_API_KEY")
-                        if not self._config.dashscope_api_key:
-                            missing.append("DASHSCOPE_API_KEY")
-                        skipped_reason = f"missing_credentials:{','.join(missing)}"
+                        ready, missing = self._config.check_douyin_xhs_asr_readiness()
+                        if ready:
+                            extracted = self._get_douyin_xhs_extractor().extract(platform, work_url, title)
+                        elif is_demo == 1:
+                            extracted = self._mock.extract(platform, work_url, title)
+                        else:
+                            skipped_reason = f"missing_credentials:{','.join(missing)}"
                 elif platform == "youtube":
                     yt_ext = self._get_youtube_extractor()
                     ok, reason = yt_ext.is_configured()

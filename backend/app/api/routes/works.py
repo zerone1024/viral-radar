@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException, Path, Query, Request
 from fastapi.responses import JSONResponse
 
 from app.collectors.base import StandardizedAccount, StandardizedPost
+from app.core.url_safety import is_valid_platform_work_url
 from app.schemas.api import ManualTranscriptPayload, TranscriptExtractPayload, WorksImportPayload
 from app.services.sop_service import format_sop_row
 
@@ -103,6 +104,7 @@ def _list_works_sync(
             d["cold_start"] = bool(d["cold_start"])
             d["has_l1"] = bool(d["has_l1"])
             d["has_l2"] = bool(d["has_l2"])
+            d["work_url_safe"] = is_valid_platform_work_url(str(d["platform"]), str(d.get("work_url") or ""))
             d["cover_proxy_url"] = f"/api/v1/media/covers/{d['id']}"
             items.append(d)
 
@@ -119,26 +121,12 @@ def execute_batch_works_import_sync(
     payload: WorksImportPayload,
     *,
     trigger_type: str = "import",
+    scope: str = "mgmt:works_import",
 ) -> dict[str, Any]:
-    """Shared batch work import handler for both management `/works/import` and machine `/sync/*`."""
+    """Shared batch work import handler for management `/works/import` and machine `/sync/*` ([P1-01], [P1-02], [P0-07])."""
     is_demo_int = 1 if payload.is_demo else 0
-    existing_scan_id = container.ingestion_service.is_batch_already_processed(is_demo_int, payload.batch_id)
-    if existing_scan_id is not None:
-        return {
-            "scan_id": existing_scan_id,
-            "batch_id": payload.batch_id,
-            "deduplicated_batch": True,
-            "creators_processed": 0,
-            "works_upserted": 0,
-            "booms_found": 0,
-        }
-
     now_iso = container.clock.now_shanghai_iso()
-    batch_obs = (
-        str(payload.observed_at)
-        if payload.observed_at is not None
-        else now_iso
-    )
+    batch_obs = str(payload.observed_at) if payload.observed_at is not None else now_iso
 
     # Normalize nested creators + flat items into grouped creator batches
     grouped: list[dict[str, Any]] = []
@@ -211,55 +199,83 @@ def execute_batch_works_import_sync(
                 }
             )
 
-    with container.db.write_transaction() as conn:
-        cur = conn.execute(
-            "INSERT INTO scan_log("
-            "scope, trigger_type, collector_mode, is_demo_domain, external_batch_id, "
-            "status, total_creators, started_at, created_at"
-            ") VALUES ('import', ?, ?, ?, ?, 'running', ?, ?, ?)",
-            (
-                trigger_type,
-                container.config.collector_mode,
-                is_demo_int,
-                payload.batch_id.strip() if payload.batch_id else None,
-                len(grouped),
-                now_iso,
-                now_iso,
-            ),
-        )
-        scan_id = int(cur.lastrowid)
+    claim = container.ingestion_service.claim_batch_in_tx(
+        is_demo=is_demo_int,
+        scope=scope,
+        trigger_type=trigger_type,
+        collector_mode=container.config.collector_mode,
+        batch_id=payload.batch_id,
+        total_creators=len(grouped),
+    )
+    if not claim["claimed"]:
+        return {
+            "scan_id": claim["scan_id"],
+            "batch_id": payload.batch_id,
+            "status": claim["status"],
+            "deduplicated_batch": True,
+            "creators_processed": 0,
+            "error_count": 0,
+            "works_upserted": 0,
+            "booms_found": 0,
+        }
 
+    scan_id = int(claim["scan_id"])
+    clean_batch_id = payload.batch_id.strip() if (payload.batch_id and payload.batch_id.strip()) else None
+    success_count = 0
+    error_count = 0
     works_upserted = 0
     booms_found = 0
-    for g in grouped:
-        res = container.ingestion_service.ingest_creator_batch(
-            is_demo=is_demo_int,
-            platform=g["platform"],
-            platform_id=g["platform_id"],
-            account=g["account"],
-            posts=g["posts"],
-            batch_observed_at=g["observed_at"],
-            batch_id=payload.batch_id.strip() if payload.batch_id else None,
-            post_observed_overrides=g["post_obs"],
-            post_transcripts=g["post_trs"],
-        )
-        works_upserted += int(res["works_upserted"])
-        booms_found += int(res["booms_found"])
+    errors: list[dict[str, Any]] = []
+    final_status = "failed"
 
-    fin_iso = container.clock.now_shanghai_iso()
-    with container.db.write_transaction() as conn:
-        conn.execute(
-            "UPDATE scan_log SET status = 'completed', success_count = ?, works_upserted = ?, "
-            "booms_found = ?, finished_at = ? WHERE id = ?",
-            (len(grouped), works_upserted, booms_found, fin_iso, scan_id),
+    try:
+        for g in grouped:
+            try:
+                res = container.ingestion_service.ingest_creator_batch(
+                    is_demo=is_demo_int,
+                    platform=g["platform"],
+                    platform_id=g["platform_id"],
+                    account=g["account"],
+                    posts=g["posts"],
+                    batch_observed_at=g["observed_at"],
+                    batch_id=clean_batch_id,
+                    post_observed_overrides=g["post_obs"],
+                    post_transcripts=g["post_trs"],
+                )
+                success_count += 1
+                works_upserted += int(res["works_upserted"])
+                booms_found += int(res["booms_found"])
+            except Exception as exc:
+                error_count += 1
+                errors.append(
+                    {
+                        "platform": g["platform"],
+                        "platform_id": g["platform_id"],
+                        "error": f"{type(exc).__name__}:{exc}",
+                    }
+                )
+    finally:
+        final_status = container.ingestion_service.finalize_batch_scan_log(
+            scan_id=scan_id,
+            total_items=len(grouped),
+            success_count=success_count,
+            error_count=error_count,
+            works_upserted=works_upserted,
+            booms_found=booms_found,
+            errors=errors,
+            redactor=container.redactor,
         )
 
     container.wake_workers()
+    safe_errors = container.redactor.redact_obj(errors)
     return {
         "scan_id": scan_id,
         "batch_id": payload.batch_id,
+        "status": final_status,
         "deduplicated_batch": False,
-        "creators_processed": len(grouped),
+        "creators_processed": success_count,
+        "error_count": error_count,
+        "errors": safe_errors,
         "works_upserted": works_upserted,
         "booms_found": booms_found,
     }
@@ -275,10 +291,14 @@ def _describe_l1_status_text(work: dict[str, Any], l1_analysis: Any, l1_q: dict[
     st = str(l1_q["status"])
     br = l1_q.get("blocked_reason")
     if st == "pending":
+        if br == "l1_ledger_corrupted" or ledger.get("ledger_corrupted"):
+            return "ledger_corrupted", "今日 L1 财务账本校验异常：已自动熔断暂停付费调用并保留现场"
         if br == "l1_restore_hold" or ledger.get("reconciliation_hold"):
             return "restore_hold", "历史备份恢复保护中：今日付费 L1 已冻结，次日 00:00 自动恢复"
         if br == "l1_pricing_unconfigured":
             return "pricing_unconfigured", "L1 单价未配置或新端点费率未确认（已暂停付费调用）"
+        if br == "l1_config_invalid":
+            return "config_invalid", "L1 费率或最大输出 Token 配置超出安全范围（已暂停付费调用）"
         if br == "l1_quota_exhausted":
             return "quota_exhausted", "今日 L1 预算/条数已达上限，次日 00:00 自动恢复"
         return "pending", "队列排队中"
@@ -341,6 +361,7 @@ def _get_work_detail_sync(container, work_id: int) -> dict[str, Any]:
         work["is_frozen"] = bool(work["is_frozen"])
         work["cold_start"] = bool(work["cold_start"])
         work["metric_missing_warning"] = bool(work["metric_missing_warning"])
+        work["work_url_safe"] = is_valid_platform_work_url(str(work["platform"]), str(work.get("work_url") or ""))
         work["cover_proxy_url"] = f"/api/v1/media/covers/{work_id}"
 
         frozen_sample = None

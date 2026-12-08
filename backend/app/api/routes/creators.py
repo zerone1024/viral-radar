@@ -6,8 +6,10 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Path, Query, Request, status
 
+from app.core.clock import normalize_observed_at, shanghai_date_from_iso
 from app.core.safe_media import cleanup_work_cover_files
 from app.core.scorer import compute_window_baseline, resolve_metric_name, tier_of
+from app.core.url_safety import is_valid_platform_work_url
 from app.schemas.api import CreatorCreatePayload, CreatorsImportPayload, CreatorUpdatePayload
 from app.services.settings_service import load_system_config_in_conn
 
@@ -109,69 +111,161 @@ def _create_creator_sync(container, payload: CreatorCreatePayload) -> dict[str, 
 
 
 def _import_creators_sync(container, payload: CreatorsImportPayload) -> dict[str, Any]:
-    now_iso = container.clock.now_shanghai_iso()
     is_demo_int = 1 if payload.is_demo else 0
+    has_batch_id = bool(payload.batch_id and payload.batch_id.strip())
+    scan_id: int | None = None
+
+    if has_batch_id:
+        claim = container.ingestion_service.claim_batch_in_tx(
+            is_demo=is_demo_int,
+            scope="mgmt:creators_import",
+            trigger_type="import",
+            collector_mode=container.config.collector_mode,
+            batch_id=payload.batch_id,
+            total_creators=len(payload.items),
+        )
+        if not claim["claimed"]:
+            return {
+                "scan_id": claim["scan_id"],
+                "batch_id": payload.batch_id,
+                "deduplicated_batch": True,
+                "created": 0,
+                "updated": 0,
+                "total": len(payload.items),
+            }
+        scan_id = int(claim["scan_id"])
+
     created = 0
     updated = 0
-    with container.db.write_transaction() as conn:
-        sys_cfg = load_system_config_in_conn(conn)
-        tiers_cfg = sys_cfg["scoring"]["tiers"]
-        for item in payload.items:
-            c_tier, _ = tier_of(item.followers, tiers_cfg)
-            existing = conn.execute(
-                "SELECT id FROM creators WHERE is_demo = ? AND platform = ? AND platform_id = ?",
-                (is_demo_int, item.platform, item.platform_id),
-            ).fetchone()
-            if existing is None:
-                conn.execute(
-                    "INSERT INTO creators("
-                    "is_demo, platform, platform_id, name, avatar_url, profile_url, "
-                    "followers, tier, is_active, notes, last_scanned_at, last_observed_at, created_at, updated_at"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)",
-                    (
-                        is_demo_int,
-                        item.platform,
-                        item.platform_id,
-                        item.name.strip() or item.platform_id,
-                        item.avatar_url.strip(),
-                        item.profile_url.strip(),
-                        int(item.followers),
-                        c_tier,
-                        1 if item.is_active else 0,
-                        item.notes,
-                        now_iso,
-                        now_iso,
-                    ),
-                )
-                created += 1
-            else:
-                conn.execute(
-                    "UPDATE creators SET "
-                    "    name = COALESCE(NULLIF(?, ''), name), "
-                    "    avatar_url = COALESCE(NULLIF(?, ''), avatar_url), "
-                    "    profile_url = COALESCE(NULLIF(?, ''), profile_url), "
-                    "    followers = CASE WHEN ? > 0 THEN ? ELSE followers END, "
-                    "    tier = COALESCE(?, tier), "
-                    "    is_active = ?, "
-                    "    notes = CASE WHEN ? != '' THEN ? ELSE notes END, "
-                    "    updated_at = ? "
-                    "WHERE id = ?",
-                    (
-                        item.name.strip(),
-                        item.avatar_url.strip(),
-                        item.profile_url.strip(),
-                        int(item.followers),
-                        int(item.followers),
-                        c_tier,
-                        1 if item.is_active else 0,
-                        item.notes,
-                        item.notes,
-                        now_iso,
-                        existing["id"],
-                    ),
-                )
-                updated += 1
-    return {"created": created, "updated": updated, "total": len(payload.items)}
+    errors: list[dict[str, Any]] = []
+    error_count = 0
+
+    try:
+        with container.db.write_transaction() as conn:
+            now_iso = container.clock.now_shanghai_iso()
+            sys_cfg = load_system_config_in_conn(conn)
+            tiers_cfg = sys_cfg["scoring"]["tiers"]
+            for item in payload.items:
+                explicit_obs_raw = item.observed_at if item.observed_at is not None else payload.observed_at
+                explicit_obs = normalize_observed_at(explicit_obs_raw, now_iso) if explicit_obs_raw is not None else None
+                existing = conn.execute(
+                    "SELECT * FROM creators WHERE is_demo = ? AND platform = ? AND platform_id = ?",
+                    (is_demo_int, item.platform, item.platform_id),
+                ).fetchone()
+                if existing is None:
+                    eff_f = int(item.followers) if item.followers is not None else 0
+                    c_tier, _ = tier_of(eff_f, tiers_cfg)
+                    init_obs = explicit_obs if (explicit_obs is not None and item.followers is not None) else None
+                    cur = conn.execute(
+                        "INSERT INTO creators("
+                        "is_demo, platform, platform_id, name, avatar_url, profile_url, "
+                        "followers, tier, is_active, notes, last_scanned_at, last_observed_at, created_at, updated_at"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)",
+                        (
+                            is_demo_int,
+                            item.platform,
+                            item.platform_id,
+                            item.name.strip() or item.platform_id,
+                            item.avatar_url.strip(),
+                            item.profile_url.strip(),
+                            eff_f,
+                            c_tier,
+                            1 if item.is_active else 0,
+                            item.notes,
+                            init_obs,
+                            now_iso,
+                            now_iso,
+                        ),
+                    )
+                    cid = int(cur.lastrowid)
+                    if init_obs is not None:
+                        snap_date = shanghai_date_from_iso(init_obs)
+                        conn.execute(
+                            "INSERT INTO creator_snapshots(creator_id, snapshot_date, followers, tier, observed_at, created_at, updated_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                            "ON CONFLICT(creator_id, snapshot_date) DO UPDATE SET "
+                            "    followers = excluded.followers, tier = excluded.tier, "
+                            "    observed_at = excluded.observed_at, updated_at = excluded.updated_at "
+                            "WHERE creator_snapshots.observed_at IS NULL OR excluded.observed_at > creator_snapshots.observed_at",
+                            (cid, snap_date, eff_f, c_tier, init_obs, now_iso, now_iso),
+                        )
+                    created += 1
+                else:
+                    cid = int(existing["id"])
+                    prev_obs = existing["last_observed_at"]
+                    is_stale_obs = bool(
+                        explicit_obs is not None and prev_obs is not None and str(explicit_obs) <= str(prev_obs)
+                    )
+                    if is_stale_obs:
+                        continue
+                    eff_f = int(item.followers) if item.followers is not None else int(existing["followers"])
+                    c_tier, _ = tier_of(eff_f, tiers_cfg)
+                    next_obs = explicit_obs if (explicit_obs is not None and item.followers is not None) else prev_obs
+                    conn.execute(
+                        "UPDATE creators SET "
+                        "    name = COALESCE(NULLIF(?, ''), name), "
+                        "    avatar_url = COALESCE(NULLIF(?, ''), avatar_url), "
+                        "    profile_url = COALESCE(NULLIF(?, ''), profile_url), "
+                        "    followers = ?, "
+                        "    tier = ?, "
+                        "    is_active = ?, "
+                        "    notes = CASE WHEN ? != '' THEN ? ELSE notes END, "
+                        "    last_observed_at = ?, "
+                        "    updated_at = ? "
+                        "WHERE id = ?",
+                        (
+                            item.name.strip(),
+                            item.avatar_url.strip(),
+                            item.profile_url.strip(),
+                            eff_f,
+                            c_tier,
+                            1 if item.is_active else 0,
+                            item.notes,
+                            item.notes,
+                            next_obs,
+                            now_iso,
+                            cid,
+                        ),
+                    )
+                    if explicit_obs is not None and item.followers is not None:
+                        snap_date = shanghai_date_from_iso(explicit_obs)
+                        conn.execute(
+                            "INSERT INTO creator_snapshots(creator_id, snapshot_date, followers, tier, observed_at, created_at, updated_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                            "ON CONFLICT(creator_id, snapshot_date) DO UPDATE SET "
+                            "    followers = excluded.followers, tier = excluded.tier, "
+                            "    observed_at = excluded.observed_at, updated_at = excluded.updated_at "
+                            "WHERE creator_snapshots.observed_at IS NULL OR excluded.observed_at > creator_snapshots.observed_at",
+                            (cid, snap_date, eff_f, c_tier, explicit_obs, now_iso, now_iso),
+                        )
+                    updated += 1
+    except Exception as exc:
+        error_count = 1
+        errors.append({"error": f"{type(exc).__name__}:{exc}"})
+        raise
+    finally:
+        if scan_id is not None:
+            container.ingestion_service.finalize_batch_scan_log(
+                scan_id=scan_id,
+                total_items=len(payload.items),
+                success_count=created + updated,
+                error_count=error_count,
+                works_upserted=0,
+                booms_found=0,
+                errors=errors,
+                redactor=container.redactor,
+            )
+
+    out: dict[str, Any] = {
+        "created": created,
+        "updated": updated,
+        "total": len(payload.items),
+    }
+    if scan_id is not None:
+        out["scan_id"] = scan_id
+        out["batch_id"] = payload.batch_id
+        out["deduplicated_batch"] = False
+    return out
 
 
 def _get_creator_detail_sync(container, creator_id: int) -> dict[str, Any]:
@@ -204,6 +298,7 @@ def _get_creator_detail_sync(container, creator_id: int) -> dict[str, Any]:
             w["is_protected_asset"] = bool(w["is_protected_asset"])
             w["is_frozen"] = bool(w["is_frozen"])
             w["cold_start"] = bool(w["cold_start"])
+            w["work_url_safe"] = is_valid_platform_work_url(str(w["platform"]), str(w.get("work_url") or ""))
             w["cover_proxy_url"] = f"/api/v1/media/covers/{w['id']}"
 
         snapshots = [

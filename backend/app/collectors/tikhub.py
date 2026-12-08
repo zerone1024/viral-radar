@@ -35,7 +35,7 @@ def parse_localized_count(raw: Any, *, allow_none: bool = False) -> int | None:
     if not text:
         return None if allow_none else 0
     low = text.lower()
-    if any(tok in low for tok in ("no views", "暂无观看", "无观看")):
+    if any(tok in low for tok in ("no views", "no likes", "暂无观看", "无观看", "暂无点赞")):
         return 0
 
     m = _NUM_UNIT_RE.search(text)
@@ -486,9 +486,14 @@ class TikHubCollector:
 
         # Request 3: Registered route get_video_info (with fallback to get_video_info_v2)
         posts: list[StandardizedPost] = []
+        partial_errors: list[dict[str, Any]] = []
+
         for v in raw_videos:
             vid = str(v.get("video_id") or v.get("id")).strip()
             detail_data: dict[str, Any] = {}
+            primary_err: TikHubCollectorError | None = None
+            fallback_err: TikHubCollectorError | None = None
+
             try:
                 info_resp = self._get_json(
                     client,
@@ -496,27 +501,49 @@ class TikHubCollector:
                     {"video_id": vid, "language_code": "en-US", "need_format": "true"},
                 )
                 detail_data = info_resp.get("data") or {}
-            except TikHubCollectorError:
+            except TikHubCollectorError as exc:
+                primary_err = exc
                 detail_data = {}
 
             player_resp = detail_data.get("playerResponse") or {}
             video_details = player_resp.get("videoDetails") or {}
             microformat = (player_resp.get("microformat") or {}).get("playerMicroformatRenderer") or {}
+            has_primary_complete = bool(
+                primary_err is None
+                and (video_details or microformat or detail_data.get("view_count") is not None)
+            )
+            has_any_primary_data = bool(primary_err is None and len(detail_data) > 0)
 
-            # Fallback to get_video_info_v2 when primary detail lacks playerResponse/view fields
-            if not video_details and not microformat and detail_data.get("view_count") is None:
+            # Fallback to get_video_info_v2 when primary detail threw an error or lacks playerResponse/view fields
+            has_fallback_detail = False
+            if not has_primary_complete:
                 try:
                     info_v2 = self._get_json(
                         client,
                         "/api/v1/youtube/web_v2/get_video_info_v2",
                         {"video_id": vid, "need_format": "true"},
                     )
-                    detail_data = info_v2.get("data") or detail_data
+                    v2_data = info_v2.get("data") or {}
+                    if v2_data:
+                        detail_data = {**detail_data, **v2_data}
                     player_resp = detail_data.get("playerResponse") or {}
                     video_details = player_resp.get("videoDetails") or {}
                     microformat = (player_resp.get("microformat") or {}).get("playerMicroformatRenderer") or {}
-                except TikHubCollectorError:
-                    pass
+                    has_fallback_detail = True
+                except TikHubCollectorError as exc:
+                    fallback_err = exc
+
+            # [P0-06]: When primary detail failed (or returned empty `{}`) AND fallback detail ALSO failed,
+            # NEVER fabricate a 0-like post observation (which could overwrite/downgrade an existing boom work).
+            # Record the failure in partial_errors and leave existing DB metrics untouched.
+            if not has_any_primary_data and not has_fallback_detail and (primary_err is not None or fallback_err is not None):
+                partial_errors.append(
+                    {
+                        "video_id": vid,
+                        "error": f"youtube_video_detail_failed:primary={primary_err};fallback={fallback_err}",
+                    }
+                )
+                continue
 
             # 1) views: int | None (preserve None when genuinely absent; never fabricate 0)
             raw_view_candidates = [
@@ -532,7 +559,7 @@ class TikHubCollector:
                     views = parsed_v
                     break
 
-            # 2) likes: non-negative int
+            # 2) likes: int | None ([P0-06]: distinguish genuine 0 likes vs genuinely hidden/absent None)
             likes: int | None = None
             for lcand in (
                 detail_data.get("like_count"),
@@ -546,7 +573,7 @@ class TikHubCollector:
             if likes is None:
                 likes = _extract_youtube_initial_data_likes(detail_data.get("initialData"))
             if likes is None:
-                likes = parse_localized_count(v.get("like_count"), allow_none=True) or 0
+                likes = parse_localized_count(v.get("like_count"), allow_none=True)
 
             # 3) create_time: exact publishDate / uploadDate -> fallback relative published_time
             ctime: int | None = None
@@ -582,7 +609,7 @@ class TikHubCollector:
                     id=vid,
                     title=title,
                     create_time=ctime,
-                    likes=max(0, int(likes)),
+                    likes=None if likes is None else max(0, int(likes)),
                     comments=comments,
                     collects=0,
                     shares=0,
@@ -593,8 +620,12 @@ class TikHubCollector:
                 )
             )
 
+        if raw_videos and not posts and partial_errors:
+            raise TikHubCollectorError(str(partial_errors[0]["error"]))
+
         return FetchResult(
             observed_at=observed_at,
             account=StandardizedAccount(name=author_name, followers=int(followers or 0), avatar_url=avatar_url),
             posts=posts,
+            partial_errors=partial_errors,
         )
