@@ -266,6 +266,23 @@ def apply_work_queue_transitions_in_tx(
     return is_boom
 
 
+CANONICAL_BATCH_SCOPE_MAP: dict[str, str] = {
+    "import": "import",
+    "mgmt:works_import": "import",
+    "sync:works": "import",
+    "sync:import": "import",
+    "sync:creators": "sync:creators",
+    "mgmt:creators_import": "sync:creators",
+    "sync:transcripts": "sync:transcripts",
+}
+
+
+def normalize_batch_scope(scope: str) -> str:
+    """Map equivalent work/creator batch aliases to their single canonical deduplication scope ([R2-P0-02])."""
+    clean = str(scope or "").strip()
+    return CANONICAL_BATCH_SCOPE_MAP.get(clean, clean)
+
+
 class IngestionService:
     """Two-phase creator & work ingestion coordinator with monotonic `observed_at` & `batch_id` watermarks."""
 
@@ -284,12 +301,13 @@ class IngestionService:
             return None
         with self._db.read_connection() as conn:
             if scope:
+                canonical_scope = normalize_batch_scope(scope)
                 row = conn.execute(
                     "SELECT id FROM scan_log "
                     "WHERE COALESCE(is_demo_domain, -1) = ? AND scope = ? AND external_batch_id = ? "
                     "  AND status IN ('pending', 'running', 'completed') "
                     "ORDER BY id DESC LIMIT 1",
-                    (int(is_demo), scope, batch_id.strip()),
+                    (int(is_demo), canonical_scope, batch_id.strip()),
                 ).fetchone()
             else:
                 row = conn.execute(
@@ -308,29 +326,90 @@ class IngestionService:
         collector_mode: str,
         batch_id: str | None,
         total_creators: int,
+        requested_observed_at: str | None = None,
     ) -> dict[str, Any]:
-        """Atomically claim an import/sync batch inside one short write transaction ([P1-01], [P0-07]).
-        Active (`pending`|`running`) and `completed` batches are deduplicated per `(is_demo, scope, batch_id)`,
-        while `failed` or `completed_with_errors` historical rows allow clean idempotent retry ([P1-02]).
+        """Atomically claim an import/sync batch inside one short write transaction ([P1-01], [R2-P0-02], [R2-P0-03]).
+        - Equivalent work endpoints normalize to `scope='import'`, creator batches to `'sync:creators'`, transcripts to `'sync:transcripts'`;
+        - Active (`pending`|`running`) and `completed` batches are deduplicated per `(is_demo, canonical_scope, batch_id)`,
+          exposing true `status` and `in_progress` flag ([R2-P0-04]);
+        - First claim persists `default_observed_at` and per-item `succeeded_keys` in `app_settings` so retries without
+          explicit `observed_at` reuse the original first-claim timestamp and skip already-succeeded items ([R2-P0-03], [R2-P1-02]).
         """
+        canonical_scope = normalize_batch_scope(scope)
         clean_batch_id = batch_id.strip() if (batch_id and batch_id.strip()) else None
         with self._db.write_transaction() as conn:
             now_iso = self._clock.now_shanghai_iso()
+            meta_key: str | None = None
+            succeeded_keys: set[str] = set()
+
             if clean_batch_id is not None:
                 existing = conn.execute(
                     "SELECT id, status FROM scan_log "
                     "WHERE COALESCE(is_demo_domain, -1) = ? AND scope = ? AND external_batch_id = ? "
                     "  AND status IN ('pending', 'running', 'completed') "
                     "ORDER BY id DESC LIMIT 1",
-                    (int(is_demo), scope, clean_batch_id),
+                    (int(is_demo), canonical_scope, clean_batch_id),
                 ).fetchone()
                 if existing is not None:
+                    ex_status = str(existing["status"])
                     return {
                         "claimed": False,
                         "scan_id": int(existing["id"]),
-                        "status": str(existing["status"]),
+                        "status": ex_status,
+                        "in_progress": ex_status in ("pending", "running"),
                         "deduplicated_batch": True,
+                        "effective_observed_at": normalize_observed_at(requested_observed_at, now_iso),
+                        "succeeded_keys": set(),
+                        "meta_key": None,
                     }
+
+                meta_key = f"batch_meta:{int(is_demo)}:{canonical_scope}:{clean_batch_id}"
+                meta_row = conn.execute(
+                    "SELECT value_json FROM app_settings WHERE key = ?",
+                    (meta_key,),
+                ).fetchone()
+                if meta_row is not None:
+                    try:
+                        meta_obj = json.loads(meta_row["value_json"])
+                    except Exception:
+                        meta_obj = {}
+                    if not isinstance(meta_obj, dict):
+                        meta_obj = {}
+                    default_obs = normalize_observed_at(meta_obj.get("default_observed_at"), now_iso)
+                    raw_keys = meta_obj.get("succeeded_keys")
+                    if isinstance(raw_keys, list):
+                        succeeded_keys = {str(k) for k in raw_keys if str(k)}
+                else:
+                    hist_row = conn.execute(
+                        "SELECT COALESCE(started_at, created_at) AS first_ts FROM scan_log "
+                        "WHERE COALESCE(is_demo_domain, -1) = ? AND scope = ? AND external_batch_id = ? "
+                        "ORDER BY id ASC LIMIT 1",
+                        (int(is_demo), canonical_scope, clean_batch_id),
+                    ).fetchone()
+                    fallback_first_ts = (
+                        str(hist_row["first_ts"])
+                        if (hist_row is not None and hist_row["first_ts"])
+                        else now_iso
+                    )
+                    default_obs = normalize_observed_at(requested_observed_at, fallback_first_ts)
+                    conn.execute(
+                        "INSERT INTO app_settings(key, value_json, updated_at) VALUES (?, ?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+                        (
+                            meta_key,
+                            json.dumps({"default_observed_at": default_obs, "succeeded_keys": []}, ensure_ascii=False),
+                            now_iso,
+                        ),
+                    )
+
+                effective_obs = (
+                    normalize_observed_at(requested_observed_at, default_obs)
+                    if requested_observed_at is not None
+                    else default_obs
+                )
+            else:
+                effective_obs = normalize_observed_at(requested_observed_at, now_iso)
+
             try:
                 cur = conn.execute(
                     "INSERT INTO scan_log("
@@ -338,7 +417,7 @@ class IngestionService:
                     "status, total_creators, started_at, created_at"
                     ") VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?)",
                     (
-                        scope,
+                        canonical_scope,
                         trigger_type,
                         collector_mode,
                         int(is_demo),
@@ -354,19 +433,28 @@ class IngestionService:
                     "WHERE COALESCE(is_demo_domain, -1) = ? AND scope = ? AND external_batch_id = ? "
                     "  AND status IN ('pending', 'running', 'completed') "
                     "ORDER BY id DESC LIMIT 1",
-                    (int(is_demo), scope, clean_batch_id),
+                    (int(is_demo), canonical_scope, clean_batch_id),
                 ).fetchone()
+                ex_status = str(existing["status"]) if existing else "running"
                 return {
                     "claimed": False,
                     "scan_id": int(existing["id"]) if existing else 0,
-                    "status": str(existing["status"]) if existing else "running",
+                    "status": ex_status,
+                    "in_progress": ex_status in ("pending", "running"),
                     "deduplicated_batch": True,
+                    "effective_observed_at": effective_obs,
+                    "succeeded_keys": set(),
+                    "meta_key": None,
                 }
             return {
                 "claimed": True,
                 "scan_id": int(cur.lastrowid),
                 "status": "running",
+                "in_progress": True,
                 "deduplicated_batch": False,
+                "effective_observed_at": effective_obs,
+                "succeeded_keys": succeeded_keys,
+                "meta_key": meta_key,
             }
 
     def finalize_batch_scan_log(
@@ -380,6 +468,8 @@ class IngestionService:
         booms_found: int,
         errors: list[dict[str, Any]],
         redactor: Any | None = None,
+        meta_key: str | None = None,
+        newly_succeeded_keys: Sequence[str] | None = None,
     ) -> str:
         if total_items == 0 or error_count == 0:
             final_status = "completed"
@@ -404,6 +494,31 @@ class IngestionService:
                     int(scan_id),
                 ),
             )
+            if meta_key and newly_succeeded_keys:
+                meta_row = conn.execute(
+                    "SELECT value_json FROM app_settings WHERE key = ?",
+                    (meta_key,),
+                ).fetchone()
+                meta_obj: dict[str, Any] = {}
+                if meta_row is not None:
+                    try:
+                        loaded = json.loads(meta_row["value_json"])
+                        if isinstance(loaded, dict):
+                            meta_obj = loaded
+                    except Exception:
+                        meta_obj = {}
+                merged_keys = sorted(
+                    {str(k) for k in (meta_obj.get("succeeded_keys") or []) if str(k)}
+                    | {str(k) for k in newly_succeeded_keys if str(k)}
+                )
+                meta_obj["succeeded_keys"] = merged_keys
+                if "default_observed_at" not in meta_obj:
+                    meta_obj["default_observed_at"] = fin_iso
+                conn.execute(
+                    "INSERT INTO app_settings(key, value_json, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+                    (meta_key, json.dumps(meta_obj, ensure_ascii=False), fin_iso),
+                )
         return final_status
 
     def ingest_creator_batch(

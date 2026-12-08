@@ -121,46 +121,81 @@ def execute_batch_works_import_sync(
     payload: WorksImportPayload,
     *,
     trigger_type: str = "import",
-    scope: str = "mgmt:works_import",
+    scope: str = "import",
 ) -> dict[str, Any]:
-    """Shared batch work import handler for management `/works/import` and machine `/sync/*` ([P1-01], [P1-02], [P0-07])."""
+    """Shared batch work import handler for `/works/import`, `/sync/works`, and `/sync/import`
+    ([R2-P0-02], [R2-P0-03], [R2-P0-04]).
+    """
     is_demo_int = 1 if payload.is_demo else 0
-    now_iso = container.clock.now_shanghai_iso()
-    batch_obs = str(payload.observed_at) if payload.observed_at is not None else now_iso
 
-    # Normalize nested creators + flat items into grouped creator batches
-    grouped: list[dict[str, Any]] = []
-    for c in payload.creators:
-        grouped.append(
-            {
-                "platform": c.platform,
-                "platform_id": c.platform_id,
-                "account": StandardizedAccount(
-                    name=c.name,
-                    followers=c.followers,
-                    avatar_url=c.avatar_url,
-                    profile_url=c.profile_url,
-                ),
-                "observed_at": c.observed_at if c.observed_at is not None else batch_obs,
-                "posts": [
-                    StandardizedPost(
-                        id=p.id,
-                        title=p.title,
-                        create_time=p.create_time,
-                        likes=p.likes,
-                        comments=p.comments,
-                        collects=p.collects,
-                        shares=p.shares,
-                        views=p.views,
-                        content_type=p.content_type,
-                        cover_url=p.cover_url,
-                        work_url=p.work_url,
-                    )
-                    for p in c.posts
-                ],
-                "post_obs": {p.id: p.observed_at for p in c.posts if p.observed_at is not None},
-                "post_trs": {p.id: p.transcript for p in c.posts if p.transcript},
+    # Normalize nested creators + flat items into deduplicated per-creator groups (preserving first-seen order)
+    grouped_map: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def _merge_creator_group(
+        *,
+        platform: str,
+        platform_id: str,
+        account: StandardizedAccount,
+        explicit_observed_at: str | None,
+        posts: list[StandardizedPost],
+        post_obs: dict[str, str],
+        post_trs: dict[str, str],
+    ) -> None:
+        key = (platform, platform_id)
+        existing = grouped_map.get(key)
+        if existing is None:
+            grouped_map[key] = {
+                "platform": platform,
+                "platform_id": platform_id,
+                "account": account,
+                "explicit_observed_at": explicit_observed_at,
+                "posts": list(posts),
+                "post_obs": dict(post_obs),
+                "post_trs": dict(post_trs),
             }
+            return
+        prev_acc: StandardizedAccount = existing["account"]
+        existing["account"] = StandardizedAccount(
+            name=account.name or prev_acc.name,
+            followers=account.followers if account.followers is not None else prev_acc.followers,
+            avatar_url=account.avatar_url or prev_acc.avatar_url,
+            profile_url=account.profile_url or prev_acc.profile_url,
+        )
+        if explicit_observed_at is not None:
+            existing["explicit_observed_at"] = explicit_observed_at
+        existing["posts"].extend(posts)
+        existing["post_obs"].update(post_obs)
+        existing["post_trs"].update(post_trs)
+
+    for c in payload.creators:
+        _merge_creator_group(
+            platform=c.platform,
+            platform_id=c.platform_id,
+            account=StandardizedAccount(
+                name=c.name,
+                followers=c.followers,
+                avatar_url=c.avatar_url,
+                profile_url=c.profile_url,
+            ),
+            explicit_observed_at=c.observed_at,
+            posts=[
+                StandardizedPost(
+                    id=p.id,
+                    title=p.title,
+                    create_time=p.create_time,
+                    likes=p.likes,
+                    comments=p.comments,
+                    collects=p.collects,
+                    shares=p.shares,
+                    views=p.views,
+                    content_type=p.content_type,
+                    cover_url=p.cover_url,
+                    work_url=p.work_url,
+                )
+                for p in c.posts
+            ],
+            post_obs={p.id: p.observed_at for p in c.posts if p.observed_at is not None},
+            post_trs={p.id: p.transcript for p in c.posts if p.transcript},
         )
 
     if payload.items:
@@ -169,35 +204,35 @@ def execute_batch_works_import_sync(
             by_creator[(it.platform, it.platform_id)].append(it)
         for (plat, pid), items in by_creator.items():
             first = items[0]
-            grouped.append(
-                {
-                    "platform": plat,
-                    "platform_id": pid,
-                    "account": StandardizedAccount(
-                        name=first.author_name,
-                        followers=first.followers,
-                    ),
-                    "observed_at": batch_obs,
-                    "posts": [
-                        StandardizedPost(
-                            id=it.id,
-                            title=it.title,
-                            create_time=it.create_time,
-                            likes=it.likes,
-                            comments=it.comments,
-                            collects=it.collects,
-                            shares=it.shares,
-                            views=it.views,
-                            content_type=it.content_type,
-                            cover_url=it.cover_url,
-                            work_url=it.work_url,
-                        )
-                        for it in items
-                    ],
-                    "post_obs": {it.id: it.observed_at for it in items if it.observed_at is not None},
-                    "post_trs": {it.id: it.transcript for it in items if it.transcript},
-                }
+            _merge_creator_group(
+                platform=plat,
+                platform_id=pid,
+                account=StandardizedAccount(
+                    name=first.author_name,
+                    followers=first.followers,
+                ),
+                explicit_observed_at=None,
+                posts=[
+                    StandardizedPost(
+                        id=it.id,
+                        title=it.title,
+                        create_time=it.create_time,
+                        likes=it.likes,
+                        comments=it.comments,
+                        collects=it.collects,
+                        shares=it.shares,
+                        views=it.views,
+                        content_type=it.content_type,
+                        cover_url=it.cover_url,
+                        work_url=it.work_url,
+                    )
+                    for it in items
+                ],
+                post_obs={it.id: it.observed_at for it in items if it.observed_at is not None},
+                post_trs={it.id: it.transcript for it in items if it.transcript},
             )
+
+    grouped = list(grouped_map.values())
 
     claim = container.ingestion_service.claim_batch_in_tx(
         is_demo=is_demo_int,
@@ -206,12 +241,14 @@ def execute_batch_works_import_sync(
         collector_mode=container.config.collector_mode,
         batch_id=payload.batch_id,
         total_creators=len(grouped),
+        requested_observed_at=payload.observed_at,
     )
     if not claim["claimed"]:
         return {
             "scan_id": claim["scan_id"],
             "batch_id": payload.batch_id,
             "status": claim["status"],
+            "in_progress": bool(claim.get("in_progress")),
             "deduplicated_batch": True,
             "creators_processed": 0,
             "error_count": 0,
@@ -220,16 +257,27 @@ def execute_batch_works_import_sync(
         }
 
     scan_id = int(claim["scan_id"])
+    batch_obs = str(claim["effective_observed_at"])
+    already_succeeded_keys: set[str] = set(claim.get("succeeded_keys") or set())
+    meta_key: str | None = claim.get("meta_key")
     clean_batch_id = payload.batch_id.strip() if (payload.batch_id and payload.batch_id.strip()) else None
+
     success_count = 0
+    skipped_already_succeeded = 0
     error_count = 0
     works_upserted = 0
     booms_found = 0
     errors: list[dict[str, Any]] = []
+    newly_succeeded_keys: list[str] = []
     final_status = "failed"
 
     try:
         for g in grouped:
+            item_key = f"{g['platform']}:{g['platform_id']}"
+            if item_key in already_succeeded_keys:
+                skipped_already_succeeded += 1
+                continue
+            creator_obs = g["explicit_observed_at"] if g["explicit_observed_at"] is not None else batch_obs
             try:
                 res = container.ingestion_service.ingest_creator_batch(
                     is_demo=is_demo_int,
@@ -237,12 +285,13 @@ def execute_batch_works_import_sync(
                     platform_id=g["platform_id"],
                     account=g["account"],
                     posts=g["posts"],
-                    batch_observed_at=g["observed_at"],
+                    batch_observed_at=creator_obs,
                     batch_id=clean_batch_id,
                     post_observed_overrides=g["post_obs"],
                     post_transcripts=g["post_trs"],
                 )
                 success_count += 1
+                newly_succeeded_keys.append(item_key)
                 works_upserted += int(res["works_upserted"])
                 booms_found += int(res["booms_found"])
             except Exception as exc:
@@ -258,12 +307,14 @@ def execute_batch_works_import_sync(
         final_status = container.ingestion_service.finalize_batch_scan_log(
             scan_id=scan_id,
             total_items=len(grouped),
-            success_count=success_count,
+            success_count=success_count + skipped_already_succeeded,
             error_count=error_count,
             works_upserted=works_upserted,
             booms_found=booms_found,
             errors=errors,
             redactor=container.redactor,
+            meta_key=meta_key,
+            newly_succeeded_keys=newly_succeeded_keys,
         )
 
     container.wake_workers()
@@ -272,8 +323,10 @@ def execute_batch_works_import_sync(
         "scan_id": scan_id,
         "batch_id": payload.batch_id,
         "status": final_status,
+        "in_progress": False,
         "deduplicated_batch": False,
         "creators_processed": success_count,
+        "creators_skipped_already_succeeded": skipped_already_succeeded,
         "error_count": error_count,
         "errors": safe_errors,
         "works_upserted": works_upserted,

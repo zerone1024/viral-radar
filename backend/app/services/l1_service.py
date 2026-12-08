@@ -22,7 +22,10 @@ from app.schemas.api import (
 from app.services.ingestion_service import enqueue_or_promote_manual_task_in_tx
 from app.services.recovery_service import (
     LedgerCorruptedError,
+    compute_effective_completed_count_readonly,
     load_or_init_l1_ledger_in_conn,
+    reconcile_l1_completion_ledger_in_conn,
+    record_l1_completion_voucher_in_conn,
     save_l1_ledger_in_conn,
 )
 from app.services.settings_service import SettingsService, load_system_config_in_conn
@@ -269,13 +272,14 @@ class L1Service:
                 }
 
             total_pico = sum_total_committed_pico(ledger)
+            eff_completed = compute_effective_completed_count_readonly(conn, today, ledger)
             return {
                 "date": today,
                 "daily_budget_usd": str(sys_cfg["l1"]["daily_budget_usd"]),
                 "total_committed_usd": pico_to_exact_usd_str(total_pico),
                 "local_calls_usd": pico_to_exact_usd_str(sum_local_calls_pico(ledger)),
                 "reconciled_gap_usd": pico_to_exact_usd_str(int(ledger.get("reconciled_gap_pico_usd") or 0)),
-                "completed_count": int(ledger.get("completed_count") or 0),
+                "completed_count": eff_completed,
                 "in_flight_count": in_flight_cnt,
                 "daily_max_count": int(sys_cfg["l1"]["daily_max_count"]),
                 "reconciliation_hold": bool(ledger.get("reconciliation_hold")),
@@ -321,6 +325,7 @@ class L1Service:
 
             try:
                 ledger = load_or_init_l1_ledger_in_conn(conn, today)
+                ledger, _ = reconcile_l1_completion_ledger_in_conn(conn, today, ledger, now_iso)
             except LedgerCorruptedError:
                 if is_paid:
                     conn.execute(
@@ -456,6 +461,7 @@ class L1Service:
 
             try:
                 ledger = load_or_init_l1_ledger_in_conn(conn, today)
+                ledger, _ = reconcile_l1_completion_ledger_in_conn(conn, today, ledger, now_iso)
             except LedgerCorruptedError as exc:
                 # [P0-12] Corrupted existing ledger -> fail closed, ZERO external paid requests, preserve raw ledger row!
                 if is_paid:
@@ -643,6 +649,11 @@ class L1Service:
             settled_pico = 0
             contract_violated = False
 
+            qrow = conn.execute(
+                "SELECT * FROM analysis_queue WHERE id = ? AND active_reservation_id = ? AND reservation_date = ?",
+                (queue_id, reservation_id, reservation_date),
+            ).fetchone()
+
             if is_paid:
                 res_ledger = load_or_init_l1_ledger_in_conn(conn, reservation_date)
                 target_call: dict[str, Any] | None = None
@@ -654,12 +665,48 @@ class L1Service:
                     return {"status": "reservation_not_found", "duplicate": True}
 
                 if target_call.get("status") != "reserved":
+                    # [R2-P0-05]: Monetary settlement is idempotently deduplicated, AND if completion_date's
+                    # ledger was previously corrupted and has now been restored, backfill `completed_count` once!
+                    prev_comp_date = str(target_call.get("completion_date") or "").strip()
+                    prev_succeeded = bool(target_call.get("completion_succeeded"))
+                    if not prev_succeeded:
+                        q_existing = conn.execute(
+                            "SELECT status, completed_date FROM analysis_queue WHERE id = ?",
+                            (queue_id,),
+                        ).fetchone()
+                        if q_existing and q_existing["status"] == "completed":
+                            prev_succeeded = True
+                            if not prev_comp_date and q_existing["completed_date"]:
+                                prev_comp_date = str(q_existing["completed_date"])
+
+                    reconciled_on_replay = False
+                    if prev_succeeded and prev_comp_date:
+                        record_l1_completion_voucher_in_conn(conn, prev_comp_date, reservation_id, now_iso)
+                        try:
+                            comp_ledger_replay = (
+                                res_ledger
+                                if prev_comp_date == reservation_date
+                                else load_or_init_l1_ledger_in_conn(conn, prev_comp_date)
+                            )
+                            _, reconciled_on_replay = reconcile_l1_completion_ledger_in_conn(
+                                conn,
+                                prev_comp_date,
+                                comp_ledger_replay,
+                                now_iso,
+                                extra_reservation_ids=[reservation_id],
+                            )
+                        except LedgerCorruptedError:
+                            # Still corrupted: preserve raw bytes untouched
+                            pass
+
                     return {
                         "status": target_call.get("status"),
                         "duplicate": True,
                         "settled_cost_pico_usd": int(target_call.get("settled_cost_pico_usd") or 0),
+                        "reconciled_completion_count": reconciled_on_replay,
                     }
 
+                will_complete = bool(qrow is not None and parsed_l1 is not None and raw_response is not None)
                 settled_pico, contract_violated = compute_settled_cost_pico_for_call(target_call, raw_response)
                 target_call["status"] = "settled"
                 target_call["settled_cost_pico_usd"] = settled_pico
@@ -667,18 +714,43 @@ class L1Service:
                 target_call["prompt_tokens"] = raw_response.prompt_tokens if raw_response else None
                 target_call["completion_tokens"] = raw_response.completion_tokens if raw_response else None
                 target_call["settled_at"] = now_iso
-                target_call["completion_date"] = completion_date
+                target_call["completion_date"] = completion_date if will_complete else None
+                target_call["completion_succeeded"] = will_complete
                 if contract_violated:
                     res_ledger["usage_contract_violated"] = True
 
                 save_l1_ledger_in_conn(conn, reservation_date, res_ledger, now_iso)
 
-            qrow = conn.execute(
-                "SELECT * FROM analysis_queue WHERE id = ? AND active_reservation_id = ? AND reservation_date = ?",
-                (queue_id, reservation_id, reservation_date),
-            ).fetchone()
             if not qrow:
-                return {"status": "already_transitioned", "duplicate": True, "settled_cost_pico_usd": settled_pico}
+                reconciled_on_replay = False
+                q_done = conn.execute(
+                    "SELECT status, completed_date FROM analysis_queue WHERE id = ?",
+                    (queue_id,),
+                ).fetchone()
+                if q_done and q_done["status"] == "completed" and q_done["completed_date"]:
+                    c_date = str(q_done["completed_date"])
+                    record_l1_completion_voucher_in_conn(conn, c_date, reservation_id, now_iso)
+                    try:
+                        comp_ledger_replay = (
+                            res_ledger
+                            if (res_ledger is not None and c_date == reservation_date)
+                            else load_or_init_l1_ledger_in_conn(conn, c_date)
+                        )
+                        _, reconciled_on_replay = reconcile_l1_completion_ledger_in_conn(
+                            conn,
+                            c_date,
+                            comp_ledger_replay,
+                            now_iso,
+                            extra_reservation_ids=[reservation_id],
+                        )
+                    except LedgerCorruptedError:
+                        pass
+                return {
+                    "status": "already_transitioned",
+                    "duplicate": True,
+                    "settled_cost_pico_usd": settled_pico,
+                    "reconciled_completion_count": reconciled_on_replay,
+                }
 
             work_id = int(qrow["work_id"])
             new_attempts = int(qrow["attempts"]) + 1
@@ -724,26 +796,40 @@ class L1Service:
 
                 conn.execute(
                     "UPDATE analysis_queue SET status = 'completed', attempts = ?, "
-                    "active_reservation_id = NULL, settled_cost_pico_usd = ?, "
+                    "active_reservation_id = NULL, completed_lease_token = ?, settled_cost_pico_usd = ?, "
                     "completed_analysis_id = ?, completed_date = ?, last_error = NULL, updated_at = ? "
                     "WHERE id = ?",
-                    (new_attempts, total_task_settled_pico, analysis_id, completion_date, now_iso, queue_id),
+                    (
+                        new_attempts,
+                        reservation_id,
+                        total_task_settled_pico,
+                        analysis_id,
+                        completion_date,
+                        now_iso,
+                        queue_id,
+                    ),
                 )
 
+                # [R2-P0-05]: Persist durable completion voucher BEFORE touching completion_date ledger
+                record_l1_completion_voucher_in_conn(conn, completion_date, reservation_id, now_iso)
+
+                completion_ledger_corrupted = False
                 try:
                     comp_ledger = (
                         res_ledger
                         if (res_ledger is not None and completion_date == reservation_date)
                         else load_or_init_l1_ledger_in_conn(conn, completion_date)
                     )
-                    done_res_list: list[str] = comp_ledger.setdefault("completed_reservations", [])
-                    if reservation_id not in done_res_list:
-                        done_res_list.append(reservation_id)
-                        comp_ledger["completed_count"] = int(comp_ledger.get("completed_count") or 0) + 1
-                        save_l1_ledger_in_conn(conn, completion_date, comp_ledger, now_iso)
+                    reconcile_l1_completion_ledger_in_conn(
+                        conn,
+                        completion_date,
+                        comp_ledger,
+                        now_iso,
+                        extra_reservation_ids=[reservation_id],
+                    )
                 except LedgerCorruptedError:
                     # Preserve corrupted completion-day ledger raw bytes without overwriting
-                    pass
+                    completion_ledger_corrupted = True
 
                 return {
                     "status": "completed",
@@ -752,6 +838,7 @@ class L1Service:
                     "analysis_id": analysis_id,
                     "settled_cost_pico_usd": settled_pico,
                     "completion_date": completion_date,
+                    "completion_ledger_corrupted": completion_ledger_corrupted,
                     "attempts": new_attempts,
                 }
 

@@ -3,10 +3,10 @@
 <!--
   Viral Radar Reference L2 Worker launchd Schedule (05:15 local / Asia/Shanghai)
   Endpoint selection by deployment mode (backend:8000 is internal-only in all Docker Compose modes):
-    - Mode A (Default Internal CA HTTPS): https://localhost:8443 (pair with --ca-cert /path/to/viral-radar/caddy_root.crt)
-    - Mode B (Public Domain ACME HTTPS):  https://radar.yourdomain.com (omit --ca-cert)
-    - Mode C (Upstream TLS / Loopback):   http://127.0.0.1:8080 (omit --ca-cert)
-    - Local Uvicorn Dev (No Docker):      http://127.0.0.1:8000 (omit --ca-cert)
+    * Mode A (Default Internal CA HTTPS): https://localhost:8443 (keep the ca-cert ProgramArguments pair below)
+    * Mode B (Public Domain ACME HTTPS):  https://radar.yourdomain.com (remove the ca-cert ProgramArguments pair)
+    * Mode C (Upstream TLS / Loopback):   http://127.0.0.1:8080 (remove the ca-cert ProgramArguments pair)
+    * Local Uvicorn Dev (No Docker):      http://127.0.0.1:8000 (remove the ca-cert ProgramArguments pair)
 -->
 <plist version="1.0">
 <dict>

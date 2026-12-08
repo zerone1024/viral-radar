@@ -118,16 +118,19 @@ def _import_creators_sync(container, payload: CreatorsImportPayload) -> dict[str
     if has_batch_id:
         claim = container.ingestion_service.claim_batch_in_tx(
             is_demo=is_demo_int,
-            scope="mgmt:creators_import",
+            scope="sync:creators",
             trigger_type="import",
             collector_mode=container.config.collector_mode,
             batch_id=payload.batch_id,
             total_creators=len(payload.items),
+            requested_observed_at=payload.observed_at,
         )
         if not claim["claimed"]:
             return {
                 "scan_id": claim["scan_id"],
                 "batch_id": payload.batch_id,
+                "status": claim["status"],
+                "in_progress": bool(claim.get("in_progress")),
                 "deduplicated_batch": True,
                 "created": 0,
                 "updated": 0,

@@ -126,7 +126,7 @@ python3 scripts/l2_worker.py --api-base http://127.0.0.1:8000 --mode api --limit
 
 ## 5. Docker Compose 三模式端口隔离生产部署
 
-先复制 `.env.example` 为 `.env` 并填写 `BASIC_AUTH_HASH`（可通过 `docker run --rm caddy:2.9-alpine caddy hash-password --plaintext '你的密码'` 生成）与 `WORKER_API_TOKEN`。所有模式下 **`backend` 容器均仅内部 `expose: ["8000"]`，不在宿主机暴露任何端口**。
+先复制 `.env.example` 为 `.env`，以**单引号字面量**填写 `BASIC_AUTH_HASH='$2a$14$...'`（可通过 `docker run --rm caddy:2.9-alpine caddy hash-password --plaintext '你的密码'` 生成；务必用单引号包裹以防 Docker Compose 对 `$` 做变量插值）与 `WORKER_API_TOKEN`。所有模式下 **`backend` 容器均仅内部 `expose: ["8000"]`，不在宿主机暴露任何端口**。
 
 1. **模式 A · 默认本地/内网内部 CA HTTPS（仅发布 `8443:443`）**：
    ```bash

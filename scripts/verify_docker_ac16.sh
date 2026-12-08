@@ -1,19 +1,50 @@
 #!/bin/sh
-# Production 3-Container End-to-End Isolated Verification Script (AC-16 + [P1-7] + [P0-10])
+# Production 3-Container End-to-End Isolated Verification Script (AC-16 + [P1-7] + [P0-10] + [R2-P1-03])
 # Uses an ephemeral Compose project, isolated volumes, loopback-only port, random paired credentials,
-# and a mode-0700 private temporary directory with guaranteed EXIT/INT/TERM cleanup so any existing
-# deployment and credentials remain 100% untouched.
+# caller environment variable isolation, single-quoted literal Compose `.env` values (preventing `$`
+# variable interpolation inside 60-char `$2a$14$...` bcrypt hashes), pre-flight resolved-config checks,
+# and a mode-0700 private temporary directory with guaranteed EXIT/INT/TERM cleanup.
 set -eu
+
+# [R2-P1-03]: Isolate test variables from caller-exported shell environment so OS env never overrides --env-file
+unset COMPOSE_PROJECT_NAME COMPOSE_FILE COMPOSE_ENV_FILES \
+      SITE_ADDRESS PROXY_BIND_ADDR PROXY_HTTPS_PORT PROXY_HTTP_PORT CADDYFILE_PATH \
+      BASIC_AUTH_USER BASIC_AUTH_HASH BASIC_AUTH_PASS WORKER_API_TOKEN LOG_LEVEL \
+      COLLECTOR_MODE TIKHUB_API_KEY TIKHUB_BASE_URL \
+      L1_MODE DEEPSEEK_API_KEY LLM_API_KEY L1_BASE_URL L1_MODEL \
+      TRANSCRIPT_MODE QUSHUIYIN_API_KEY QUSHUIYIN_API_URL DASHSCOPE_API_KEY DASHSCOPE_BASE_URL \
+      YTDLP_BIN WHISPER_API_KEY WHISPER_BASE_URL WHISPER_MODEL WHISPER_CLI_BIN
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/vr_ac16.XXXXXXXXXX")"
 chmod 700 "$TMP_DIR"
 ENV_FILE="$TMP_DIR/ac16.env"
 PROJ="vr_ac16_$(python3 -c 'import secrets; print(secrets.token_hex(6))')"
 
+resolve_compose_cmd() {
+    if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
+        echo "docker compose"
+        return 0
+    fi
+    if command -v docker-compose >/dev/null 2>&1; then
+        echo "docker-compose"
+        return 0
+    fi
+    return 1
+}
+
+COMPOSE_BIN=""
+if COMPOSE_BIN="$(resolve_compose_cmd)"; then
+    :
+else
+    echo "ERROR: Neither 'docker compose' nor 'docker-compose' was found in PATH." >&2
+    rm -rf "$TMP_DIR"
+    exit 127
+fi
+
 cleanup() {
     rc=$?
-    if command -v docker >/dev/null 2>&1 && [ -f "$ENV_FILE" ]; then
-        docker compose -p "$PROJ" --env-file "$ENV_FILE" -f docker-compose.base.yml -f docker-compose.yml down -v --remove-orphans >/dev/null 2>&1 || true
+    if [ -n "$COMPOSE_BIN" ] && [ -f "$ENV_FILE" ] && command -v docker >/dev/null 2>&1; then
+        $COMPOSE_BIN -p "$PROJ" --env-file "$ENV_FILE" -f docker-compose.base.yml -f docker-compose.yml down -v --remove-orphans >/dev/null 2>&1 || true
     fi
     rm -rf "$TMP_DIR"
     exit "$rc"
@@ -24,41 +55,75 @@ FREE_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 
 RAND_PASS="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
 RAND_WORKER_TOK="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
 ADMIN_USER="ac16_admin"
+BOOTSTRAP_HASH='$2a$14$AbCdEfGhIjKlMnOpQrStUu0123456789abcdefABCDEF012345678'
 
-# Bootstrap minimal env file (empty WORKER_API_TOKEN initially to test fail-closed 503)
-cat >"$ENV_FILE" <<EOF
-SITE_ADDRESS=localhost
-PROXY_BIND_ADDR=127.0.0.1
-PROXY_HTTPS_PORT=${FREE_PORT}
-PROXY_HTTP_PORT=18080
-BASIC_AUTH_USER=${ADMIN_USER}
-BASIC_AUTH_HASH=\$2a\$14\$000000000000000000000u0000000000000000000000000000000
-WORKER_API_TOKEN=
-COLLECTOR_MODE=mock
-L1_MODE=mock
-TRANSCRIPT_MODE=mock
-EOF
+# [R2-P1-03]: Write all sensitive / `$`-bearing values using single-quoted Compose `.env` literal syntax
+# (`KEY='VALUE'`) so Docker Compose dotenv never interpolates `$<alnum>` segments inside bcrypt salts.
+python3 - "$ENV_FILE" "$FREE_PORT" "$ADMIN_USER" "$BOOTSTRAP_HASH" <<'PY'
+import sys
+from pathlib import Path
+
+env_path = Path(sys.argv[1])
+free_port = sys.argv[2]
+admin_user = sys.argv[3]
+bootstrap_hash = sys.argv[4]
+
+def sq(val: str) -> str:
+    if "'" in val:
+        raise ValueError("Single quote forbidden in Compose literal env token")
+    return f"'{val}'"
+
+lines = [
+    "SITE_ADDRESS='localhost'",
+    "PROXY_BIND_ADDR='127.0.0.1'",
+    f"PROXY_HTTPS_PORT={sq(free_port)}",
+    "PROXY_HTTP_PORT='18080'",
+    f"BASIC_AUTH_USER={sq(admin_user)}",
+    f"BASIC_AUTH_HASH={sq(bootstrap_hash)}",
+    "WORKER_API_TOKEN=''",
+    "COLLECTOR_MODE='mock'",
+    "L1_MODE='mock'",
+    "TRANSCRIPT_MODE='mock'",
+]
+env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+PY
 chmod 600 "$ENV_FILE"
 
-COMPOSE_A="docker compose -p $PROJ --env-file $ENV_FILE -f docker-compose.base.yml -f docker-compose.yml"
+COMPOSE_A="$COMPOSE_BIN -p $PROJ --env-file $ENV_FILE -f docker-compose.base.yml -f docker-compose.yml"
 
-echo "[1/7] Verifying clean port isolation across Mode A, Mode B, and Mode C..."
-$COMPOSE_A config > "$TMP_DIR/mode_a.yml"
-docker compose -p "$PROJ" --env-file "$ENV_FILE" -f docker-compose.base.yml -f docker-compose.acme.yml config > "$TMP_DIR/mode_b.yml"
-docker compose -p "$PROJ" --env-file "$ENV_FILE" -f docker-compose.base.yml -f docker-compose.upstream-tls.yml config > "$TMP_DIR/mode_c.yml"
+echo "[1/7] Verifying clean port isolation & literal env resolution across Mode A, Mode B, and Mode C..."
+$COMPOSE_A config --format json > "$TMP_DIR/mode_a.json"
+$COMPOSE_BIN -p "$PROJ" --env-file "$ENV_FILE" -f docker-compose.base.yml -f docker-compose.acme.yml config --format json > "$TMP_DIR/mode_b.json"
+$COMPOSE_BIN -p "$PROJ" --env-file "$ENV_FILE" -f docker-compose.base.yml -f docker-compose.upstream-tls.yml config --format json > "$TMP_DIR/mode_c.json"
 
-python3 - "$TMP_DIR" "$FREE_PORT" <<'PY'
-import sys, yaml
+python3 - "$TMP_DIR" "$FREE_PORT" "$ADMIN_USER" "$BOOTSTRAP_HASH" "" <<'PY'
+import json
+import sys
 from pathlib import Path
 
 tmp_dir = Path(sys.argv[1])
 free_port = str(sys.argv[2])
+expected_user = sys.argv[3]
+expected_hash = sys.argv[4]
+expected_worker_tok = sys.argv[5]
 
-def ports_of(path: Path) -> set[str]:
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+def load_cfg(name: str) -> dict:
+    return json.loads((tmp_dir / name).read_text(encoding="utf-8"))
+
+def env_dict(svc: dict) -> dict[str, str]:
+    raw = svc.get("environment") or {}
+    if isinstance(raw, dict):
+        return {str(k): ("" if v is None else str(v)) for k, v in raw.items()}
+    out = {}
+    for item in raw:
+        k, _, v = str(item).partition("=")
+        out[k] = v
+    return out
+
+def ports_of(data: dict, label: str) -> set[str]:
     svcs = data["services"]
-    assert not svcs["backend"].get("ports"), f"backend must NOT expose host ports in {path}"
-    assert not svcs["backup"].get("ports"), f"backup must NOT expose host ports in {path}"
+    assert not svcs["backend"].get("ports"), f"backend must NOT expose host ports in {label}"
+    assert not svcs["backup"].get("ports"), f"backup must NOT expose host ports in {label}"
     out = set()
     for p in (svcs["proxy"].get("ports") or []):
         if isinstance(p, dict):
@@ -68,16 +133,35 @@ def ports_of(path: Path) -> set[str]:
             out.add(str(p))
     return out
 
-pa = ports_of(tmp_dir / "mode_a.yml")
-pb = ports_of(tmp_dir / "mode_b.yml")
-pc = ports_of(tmp_dir / "mode_c.yml")
+cfg_a = load_cfg("mode_a.json")
+cfg_b = load_cfg("mode_b.json")
+cfg_c = load_cfg("mode_c.json")
+
+pa = ports_of(cfg_a, "mode_a")
+pb = ports_of(cfg_b, "mode_b")
+pc = ports_of(cfg_c, "mode_c")
 assert pa == {f"127.0.0.1:{free_port}:443"}, f"Mode A ports dirty: {pa}"
 assert all(not x.endswith(f"{free_port}:443") for x in pb) and len(pb) == 2, f"Mode B ports dirty: {pb}"
 assert pc == {"127.0.0.1:18080:80"}, f"Mode C ports dirty: {pc}"
-print("Port isolation verified (loopback Mode A / clean Mode B / loopback Mode C).")
+
+proxy_env = env_dict(cfg_a["services"]["proxy"])
+backend_env = env_dict(cfg_a["services"]["backend"])
+assert proxy_env.get("BASIC_AUTH_USER") == expected_user, f"BASIC_AUTH_USER mismatch: {proxy_env.get('BASIC_AUTH_USER')}"
+assert proxy_env.get("BASIC_AUTH_HASH") == expected_hash and len(proxy_env["BASIC_AUTH_HASH"]) == 60, (
+    f"BASIC_AUTH_HASH truncated or corrupted by Compose interpolation: len={len(proxy_env.get('BASIC_AUTH_HASH', ''))}"
+)
+assert backend_env.get("WORKER_API_TOKEN") == expected_worker_tok, (
+    f"WORKER_API_TOKEN unexpected override (len={len(backend_env.get('WORKER_API_TOKEN', ''))})"
+)
+print("Port isolation and literal 60-char bcrypt / empty WORKER_API_TOKEN resolution verified.")
 PY
 
-echo "[2/7] Building images and generating paired bcrypt hash for random Basic Auth secret..."
+if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
+    echo "ERROR: Docker Engine daemon is not running or accessible on this host; cannot execute live container steps [2/7]-[7/7]." >&2
+    exit 127
+fi
+
+echo "[2/7] Building images, generating paired bcrypt hash, and pre-flight verifying resolved Compose config..."
 $COMPOSE_A build proxy backend backup
 PAIRED_HASH="$($COMPOSE_A run --rm --no-deps proxy caddy hash-password --plaintext "$RAND_PASS" | tr -d '\r\n')"
 [ -n "$PAIRED_HASH" ]
@@ -85,13 +169,34 @@ PAIRED_HASH="$($COMPOSE_A run --rm --no-deps proxy caddy hash-password --plainte
 python3 - "$ENV_FILE" "$PAIRED_HASH" <<'PY'
 import sys
 from pathlib import Path
+
 p = Path(sys.argv[1])
 h = sys.argv[2]
+assert "'" not in h and h.startswith("$2") and len(h) == 60, f"Invalid paired bcrypt hash length: {len(h)}"
 lines = [
-    f"BASIC_AUTH_HASH={h}" if line.startswith("BASIC_AUTH_HASH=") else line
+    f"BASIC_AUTH_HASH='{h}'" if line.startswith("BASIC_AUTH_HASH=") else line
     for line in p.read_text(encoding="utf-8").splitlines()
 ]
 p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+PY
+
+$COMPOSE_A config --format json > "$TMP_DIR/mode_a_paired_empty_tok.json"
+python3 - "$TMP_DIR/mode_a_paired_empty_tok.json" "$FREE_PORT" "$ADMIN_USER" "$PAIRED_HASH" "" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+free_port, expected_user, expected_hash, expected_tok = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+proxy_env = data["services"]["proxy"]["environment"]
+backend_env = data["services"]["backend"]["environment"]
+ports = {f"{p.get('host_ip') or '0.0.0.0'}:{p['published']}:{p['target']}" for p in data["services"]["proxy"]["ports"]}
+assert ports == {f"127.0.0.1:{free_port}:443"}, f"Unexpected Mode A ports: {ports}"
+assert proxy_env.get("BASIC_AUTH_USER") == expected_user
+assert proxy_env.get("BASIC_AUTH_HASH") == expected_hash and len(proxy_env["BASIC_AUTH_HASH"]) == 60, (
+    f"Paired BASIC_AUTH_HASH corrupted after Compose parse: len={len(proxy_env.get('BASIC_AUTH_HASH', ''))}"
+)
+assert (backend_env.get("WORKER_API_TOKEN") or "") == expected_tok, "WORKER_API_TOKEN must be empty for 503 pre-check"
 PY
 
 echo "[3/7] Starting ephemeral Mode A stack on https://localhost:${FREE_PORT} (loopback only)..."
@@ -123,14 +228,29 @@ echo "[4/7] Verifying fail-closed 503 when WORKER_API_TOKEN is empty, then testi
 python3 - "$ENV_FILE" "$RAND_WORKER_TOK" <<'PY'
 import sys
 from pathlib import Path
+
 p = Path(sys.argv[1])
 tok = sys.argv[2]
+assert "'" not in tok and len(tok) >= 16
 lines = [
-    f"WORKER_API_TOKEN={tok}" if line.startswith("WORKER_API_TOKEN=") else line
+    f"WORKER_API_TOKEN='{tok}'" if line.startswith("WORKER_API_TOKEN=") else line
     for line in p.read_text(encoding="utf-8").splitlines()
 ]
 p.write_text("\n".join(lines) + "\n", encoding="utf-8")
 PY
+
+$COMPOSE_A config --format json > "$TMP_DIR/mode_a_paired_active_tok.json"
+python3 - "$TMP_DIR/mode_a_paired_active_tok.json" "$PAIRED_HASH" "$RAND_WORKER_TOK" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+expected_hash, expected_tok = sys.argv[2], sys.argv[3]
+assert data["services"]["proxy"]["environment"].get("BASIC_AUTH_HASH") == expected_hash
+assert data["services"]["backend"]["environment"].get("WORKER_API_TOKEN") == expected_tok
+PY
+
 $COMPOSE_A up -d backend
 
 for _ in $(seq 1 30); do

@@ -336,17 +336,24 @@ def _match_douyin_profile_identity(
     expected_uid: str = "",
     fallback_name: str = "",
 ) -> bool:
-    """[P0-05] `opencli douyin profile` has NO target argument and returns the logged-in user's own profile.
-    Only attach profile follower count / nickname if it explicitly matches the target creator's identity.
+    """[P0-05] & [R2-P1-01]: `opencli douyin profile` has NO target argument and returns the logged-in user's own profile.
+    Merge profile metadata ONLY when verifiable platform IDs (`sec_uid` or `uid`) match and NEVER on display nickname
+    (since distinct Douyin accounts can share the same nickname).
     """
+    _ = fallback_name  # Display nickname is non-unique and never used for identity binding
     p_sec = str(profile_row.get("sec_uid") or profile_row.get("sec_user_id") or "").strip()
+    p_uid = str(profile_row.get("uid") or "").strip()
+    exp_uid = str(expected_uid or "").strip()
+
+    # Explicit conflict on either verifiable identifier immediately disqualifies profile merge
+    if p_sec and clean_sec_uid and p_sec != clean_sec_uid:
+        return False
+    if exp_uid and p_uid and p_uid != exp_uid:
+        return False
+
     if p_sec and p_sec == clean_sec_uid:
         return True
-    p_uid = str(profile_row.get("uid") or "").strip()
-    if expected_uid and p_uid and p_uid == str(expected_uid).strip():
-        return True
-    p_nick = str(profile_row.get("nickname") or profile_row.get("name") or "").strip()
-    if fallback_name and p_nick and p_nick == fallback_name.strip():
+    if exp_uid and p_uid and p_uid == exp_uid:
         return True
     return False
 
@@ -1112,6 +1119,25 @@ def _save_state_atomic(state_path: Path, state_obj: dict[str, Any], secrets: lis
     os.replace(tmp_path, state_path)
 
 
+def _is_stage_terminal_success(http_code: int, resp: Any) -> bool:
+    """[R2-P0-04]: Verify a sync stage truly reached a terminal zero-error completion state.
+    Rejects HTTP!=200, `in_progress=True` (`running`/`pending` deduplicated claims),
+    `completed_with_errors`/`failed`, `error_count > 0`, and `missing_works > 0`.
+    """
+    if http_code != 200 or not isinstance(resp, dict):
+        return False
+    if bool(resp.get("in_progress")):
+        return False
+    st = str(resp.get("status") or "").strip().lower()
+    if st not in ("ok", "completed"):
+        return False
+    if int(resp.get("error_count") or 0) > 0:
+        return False
+    if int(resp.get("missing_works") or 0) > 0:
+        return False
+    return True
+
+
 def _load_resumable_session(state_path: Path | None, target_fingerprint: str) -> dict[str, Any] | None:
     if state_path is None or not state_path.exists():
         return None
@@ -1251,66 +1277,74 @@ def main(
 
         base = args.server.rstrip("/")
 
+        def _persist_unfinished_checkpoint(last_error: dict[str, Any] | None = None) -> None:
+            if state_path is None:
+                return
+            payload_state: dict[str, Any] = {
+                "target_fingerprint": target_fp,
+                "batch_id": bundle["batch_id"],
+                "observed_at": bundle["observed_at"],
+                "completed": False,
+                "stages": stages,
+                "stage_responses": stage_responses,
+                "bundle": bundle,
+            }
+            if last_error is not None:
+                payload_state["last_error"] = last_error
+            _save_state_atomic(state_path, payload_state, secrets_list)
+
         # Stage 1: Creators
         if not stages["creators"]:
             c_code, c_resp = post_sync_json(f"{base}/api/v1/sync/creators", token, bundle["creators_payload"])
-            if c_code != 200:
-                sys.stderr.write(redact_secret(f"ERROR: /api/v1/sync/creators HTTP {c_code}: {c_resp}\n", secrets_list))
+            stage_responses["creators_sync"] = c_resp
+            if not _is_stage_terminal_success(c_code, c_resp):
+                _persist_unfinished_checkpoint({"stage": "creators", "http_status": c_code, "response": c_resp})
+                sys.stderr.write(
+                    redact_secret(
+                        f"ERROR: /api/v1/sync/creators stage incomplete (HTTP {c_code}): {json.dumps(c_resp, ensure_ascii=False)}\n",
+                        secrets_list,
+                    )
+                )
                 return 1
             stages["creators"] = True
-            stage_responses["creators_sync"] = c_resp
-            if state_path is not None:
-                _save_state_atomic(
-                    state_path,
-                    {
-                        "target_fingerprint": target_fp,
-                        "batch_id": bundle["batch_id"],
-                        "observed_at": bundle["observed_at"],
-                        "completed": False,
-                        "stages": stages,
-                        "stage_responses": stage_responses,
-                        "bundle": bundle,
-                    },
-                    secrets_list,
-                )
+            _persist_unfinished_checkpoint()
         else:
             c_resp = stage_responses.get("creators_sync") or {"status": "skipped_completed_stage", "batch_id": bundle["batch_id"]}
 
-        # Stage 2: Works
+        # Stage 2: Works (must reach terminal completion BEFORE transcripts are pushed)
         if not stages["works"]:
             w_code, w_resp = post_sync_json(f"{base}/api/v1/sync/works", token, bundle["works_payload"])
-            if w_code != 200:
-                sys.stderr.write(redact_secret(f"ERROR: /api/v1/sync/works HTTP {w_code}: {w_resp}\n", secrets_list))
+            stage_responses["works_sync"] = w_resp
+            if not _is_stage_terminal_success(w_code, w_resp):
+                _persist_unfinished_checkpoint({"stage": "works", "http_status": w_code, "response": w_resp})
+                sys.stderr.write(
+                    redact_secret(
+                        f"ERROR: /api/v1/sync/works stage incomplete (HTTP {w_code}): {json.dumps(w_resp, ensure_ascii=False)}\n",
+                        secrets_list,
+                    )
+                )
                 return 1
             stages["works"] = True
-            stage_responses["works_sync"] = w_resp
-            if state_path is not None:
-                _save_state_atomic(
-                    state_path,
-                    {
-                        "target_fingerprint": target_fp,
-                        "batch_id": bundle["batch_id"],
-                        "observed_at": bundle["observed_at"],
-                        "completed": False,
-                        "stages": stages,
-                        "stage_responses": stage_responses,
-                        "bundle": bundle,
-                    },
-                    secrets_list,
-                )
+            _persist_unfinished_checkpoint()
         else:
             w_resp = stage_responses.get("works_sync") or {"status": "skipped_completed_stage", "batch_id": bundle["batch_id"]}
 
-        # Stage 3: Transcripts (optional)
+        # Stage 3: Transcripts (optional; executed only after works stage has terminally succeeded)
         tr_resp = None
         if bundle.get("transcripts_payload"):
             if not stages["transcripts"]:
                 t_code, tr_resp = post_sync_json(f"{base}/api/v1/sync/transcripts", token, bundle["transcripts_payload"])
-                if t_code != 200:
-                    sys.stderr.write(redact_secret(f"ERROR: /api/v1/sync/transcripts HTTP {t_code}: {tr_resp}\n", secrets_list))
+                stage_responses["transcripts_sync"] = tr_resp
+                if not _is_stage_terminal_success(t_code, tr_resp):
+                    _persist_unfinished_checkpoint({"stage": "transcripts", "http_status": t_code, "response": tr_resp})
+                    sys.stderr.write(
+                        redact_secret(
+                            f"ERROR: /api/v1/sync/transcripts stage incomplete (HTTP {t_code}): {json.dumps(tr_resp, ensure_ascii=False)}\n",
+                            secrets_list,
+                        )
+                    )
                     return 1
                 stages["transcripts"] = True
-                stage_responses["transcripts_sync"] = tr_resp
             else:
                 tr_resp = stage_responses.get("transcripts_sync") or {"status": "skipped_completed_stage", "batch_id": bundle["batch_id"]}
 
