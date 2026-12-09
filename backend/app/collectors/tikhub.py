@@ -258,7 +258,7 @@ class TikHubCollector:
                 raise TikHubCollectorError(f"douyin_share_url_resolve_failed:{share_url}")
             return sec_uid, "", None, ""
 
-        # Treat as Douyin unique_id (抖音号, e.g., qieman1105)
+        # Treat as Douyin unique_id (抖音号)
         payload = self._get_json(
             client,
             "/api/v1/douyin/web/handler_user_profile_v2",
