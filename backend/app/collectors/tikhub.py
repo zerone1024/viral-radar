@@ -220,6 +220,68 @@ class TikHubCollector:
                 return self._fetch_youtube(client, platform_id, max_pages, existing_name, existing_followers)
             raise TikHubCollectorError(f"unsupported_platform:{platform}")
 
+    def _resolve_douyin_sec_uid(
+        self,
+        client: httpx.Client,
+        raw_identifier: str,
+    ) -> tuple[str, str, int | None, str]:
+        """Resolve a Douyin sec_uid, profile URL, mobile share link (v.douyin.com), or unique_id (抖音号)
+        into `(sec_uid, nickname, followers, avatar_url)`.
+        Already-valid `MS4wLjABAAAA...` sec_uids incur zero extra API calls.
+        """
+        raw = (raw_identifier or "").strip()
+        if not raw:
+            raise TikHubCollectorError("douyin_empty_identifier")
+
+        if raw.startswith("MS4wLjABAAAA"):
+            return raw, "", None, ""
+
+        m_url_sec = re.search(r"douyin\.com/user/(MS4wLjABAAAA[A-Za-z0-9_-]+)", raw)
+        if m_url_sec:
+            return m_url_sec.group(1), "", None, ""
+
+        m_http = re.search(r"https?://[^\s\"'<>]+", raw)
+        if m_http:
+            share_url = m_http.group(0)
+            payload = self._get_json(
+                client,
+                "/api/v1/douyin/web/get_sec_user_id",
+                {"url": share_url},
+            )
+            data = payload.get("data")
+            sec_uid = ""
+            if isinstance(data, str):
+                sec_uid = data.strip()
+            elif isinstance(data, dict):
+                sec_uid = str(data.get("sec_user_id") or data.get("sec_uid") or "").strip()
+            if not sec_uid:
+                raise TikHubCollectorError(f"douyin_share_url_resolve_failed:{share_url}")
+            return sec_uid, "", None, ""
+
+        # Treat as Douyin unique_id (抖音号, e.g., qieman1105)
+        payload = self._get_json(
+            client,
+            "/api/v1/douyin/web/handler_user_profile_v2",
+            {"unique_id": raw},
+        )
+        data = payload.get("data") or {}
+        uinfo = (
+            data.get("user_info")
+            or data.get("user")
+            or (data if isinstance(data, dict) else {})
+        )
+        sec_uid = str(uinfo.get("sec_uid") or uinfo.get("sec_user_id") or "").strip() if isinstance(uinfo, dict) else ""
+        if not sec_uid:
+            raise TikHubCollectorError(f"douyin_unique_id_not_found:{raw}")
+        nickname = str(uinfo.get("nickname") or "").strip()
+        raw_followers = uinfo.get("follower_count")
+        if raw_followers is None:
+            raw_followers = uinfo.get("mplatform_followers_count")
+        followers = max(0, int(raw_followers)) if raw_followers is not None else None
+        av_list = ((uinfo.get("avatar_thumb") or {}).get("url_list")) or []
+        avatar_url = str(av_list[0]) if av_list else ""
+        return sec_uid, nickname, followers, avatar_url
+
     def _fetch_douyin(
         self,
         client: httpx.Client,
@@ -229,19 +291,25 @@ class TikHubCollector:
         existing_followers: int,
     ) -> FetchResult:
         observed_at = self._clock.now_shanghai_iso()
+        original_id = (sec_user_id or "").strip()
+        resolved_sec_uid, resolved_name, resolved_followers, resolved_avatar = self._resolve_douyin_sec_uid(
+            client, original_id
+        )
         cursor: int | str = 0
         posts: list[StandardizedPost] = []
         seen_ids: set[str] = set()
         author_name = existing_name
-        followers: int | None = None
-        avatar_url = ""
+        if resolved_name and (not author_name or author_name == original_id):
+            author_name = resolved_name
+        followers: int | None = resolved_followers
+        avatar_url = resolved_avatar
 
         for _ in range(max(1, max_pages)):
             payload = self._get_json(
                 client,
                 "/api/v1/douyin/app/v3/fetch_user_post_videos",
                 {
-                    "sec_user_id": sec_user_id,
+                    "sec_user_id": resolved_sec_uid,
                     "max_cursor": cursor,
                     "count": 20,
                     "sort_type": 0,
@@ -256,10 +324,14 @@ class TikHubCollector:
                     continue
                 seen_ids.add(wid)
                 author = item.get("author") or {}
-                if not author_name and author.get("nickname"):
+                if author.get("nickname") and (not author_name or author_name == original_id):
                     author_name = str(author["nickname"])
-                if followers is None and author.get("follower_count") is not None:
-                    followers = max(0, int(author["follower_count"]))
+                if followers is None:
+                    raw_f = author.get("follower_count")
+                    if raw_f is None:
+                        raw_f = author.get("mplatform_followers_count")
+                    if raw_f is not None:
+                        followers = max(0, int(raw_f))
                 if not avatar_url:
                     av_list = ((author.get("avatar_thumb") or {}).get("url_list")) or []
                     if av_list:
@@ -306,7 +378,7 @@ class TikHubCollector:
             prof = self._get_json(
                 client,
                 "/api/v1/douyin/app/v3/handler_user_profile",
-                {"sec_user_id": sec_user_id},
+                {"sec_user_id": resolved_sec_uid},
             )
             user_obj = (prof.get("data") or {}).get("user") or (prof.get("data") or {})
             if user_obj.get("nickname"):

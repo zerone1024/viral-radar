@@ -83,6 +83,8 @@ class AppConfig:
     enable_background_workers: bool = True
     enable_scheduler: bool = True
     enable_lease_reaper: bool = True
+    # Local desktop TUN Fake-IP proxy compatibility (default False for strict public-only production SSRF guard)
+    allow_fake_ip_proxy: bool = False
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "AppConfig":
@@ -129,6 +131,7 @@ class AppConfig:
             enable_background_workers=_parse_bool(e.get("ENABLE_BACKGROUND_WORKERS"), True),
             enable_scheduler=_parse_bool(e.get("ENABLE_SCHEDULER"), True),
             enable_lease_reaper=_parse_bool(e.get("ENABLE_LEASE_REAPER"), True),
+            allow_fake_ip_proxy=_parse_bool(e.get("ALLOW_FAKE_IP_PROXY"), False),
         )
 
     @property

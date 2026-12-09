@@ -85,6 +85,20 @@ def validate_platform_work_url(platform: str, url: str) -> str:
     return url.strip()
 
 
+_FAKE_IP_PROXY_V4_NET = ipaddress.ip_network("198.18.0.0/15")
+
+
+def is_fake_ip_proxy_addr(raw_ip: str) -> bool:
+    """Return True if raw_ip falls inside RFC 2544 198.18.0.0/15 commonly used by local TUN Fake-IP proxies."""
+    try:
+        ip = ipaddress.ip_address(raw_ip.split("%")[0])
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return isinstance(ip, ipaddress.IPv4Address) and ip in _FAKE_IP_PROXY_V4_NET
+
+
 def is_strictly_public_ip(raw_ip: str) -> bool:
     """Strict public unicast IP allowlist.
     Requires ip.is_global == True and excludes private, loopback, link-local, metadata,
@@ -238,10 +252,12 @@ class SafeMediaFetcher:
         dns_resolver: typing.Callable[[str, int], list[str]] | None = None,
         dialer: typing.Callable[[str, int, float], httpcore.NetworkStream] | None = None,
         ssl_context: ssl.SSLContext | None = None,
+        allow_fake_ip_proxy: bool = False,
     ) -> None:
         self._dns_resolver = dns_resolver or default_dns_resolver
         self._dialer = dialer or default_tcp_dialer
         self._ssl_context = ssl_context or ssl.create_default_context()
+        self._allow_fake_ip_proxy = bool(allow_fake_ip_proxy)
         self._dns_executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="safe-dns")
 
     def _resolve_and_approve_hop(self, url: str, deadline: float) -> tuple[str, str, int, tuple[str, ...]]:
@@ -285,11 +301,15 @@ class SafeMediaFetcher:
             raise SSRFBlockedError(f"dns_empty_result:{hostname}")
 
         # Reject the entire hop if ANY candidate IP (A or AAAA) is non-public
+        # (Optional opt-in: allow RFC 2544 198.18.0.0/15 TUN Fake-IP ONLY for resolved non-local hostnames)
         approved: list[str] = []
         for raw_ip in resolved_ips:
-            if not is_strictly_public_ip(raw_ip):
+            if is_strictly_public_ip(raw_ip):
+                approved.append(raw_ip)
+            elif self._allow_fake_ip_proxy and not hostname.endswith(".local") and is_fake_ip_proxy_addr(raw_ip):
+                approved.append(raw_ip)
+            else:
                 raise SSRFBlockedError(f"blocked_non_public_resolved_ip:{hostname}->{raw_ip}")
-            approved.append(raw_ip)
 
         return scheme, hostname, port, tuple(approved)
 

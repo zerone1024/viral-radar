@@ -49,11 +49,11 @@ const deletePreview = ref<{
 } | null>(null)
 const deleting = ref(false)
 
-function showMsg(msg: string) {
+function showMsg(msg: string, durationMs = 4500) {
   toast.value = msg
   setTimeout(() => {
     if (toast.value === msg) toast.value = ''
-  }, 3500)
+  }, durationMs)
 }
 
 async function loadCreators() {
@@ -115,9 +115,30 @@ async function handleToggleActive(c: CreatorItem) {
 }
 
 async function handleScanCreator(c: CreatorItem) {
-  await apiClient.triggerScan(`creator:${c.id}`)
-  showMsg(`已触发「${c.name}」单账号扫描`)
-  setTimeout(loadCreators, 600)
+  try {
+    const trig = await apiClient.triggerScan(`creator:${c.id}`)
+    showMsg(`正在扫描「${c.name}」...`, 15000)
+    const scanId = trig.scan_id
+    for (let i = 0; i < 30; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 1000))
+      const scans = await apiClient.listScans(15)
+      const hit = scans.items.find((s) => Number(s.id) === Number(scanId))
+      if (!hit || hit.status === 'pending' || hit.status === 'running') continue
+      await loadCreators()
+      if (hit.status === 'completed') {
+        showMsg(`「${c.name}」扫描完成：同步 ${hit.works_upserted ?? 0} 条作品，检出 ${hit.booms_found ?? 0} 条爆款`, 6000)
+      } else {
+        const errs = Array.isArray(hit.error_details) ? hit.error_details : []
+        const firstErr = errs[0]?.error || hit.status
+        showMsg(`「${c.name}」扫描失败：${firstErr}`, 10000)
+      }
+      return
+    }
+    await loadCreators()
+    showMsg(`「${c.name}」扫描仍在后台进行，请稍后刷新查看`, 5000)
+  } catch (err: any) {
+    showMsg(`触发扫描失败: ${err?.message}`, 8000)
+  }
 }
 
 async function openDeletePreview(c: CreatorItem) {
@@ -301,7 +322,7 @@ onMounted(loadCreators)
           <div>
             <label class="block text-zinc-500 mb-1">平台</label>
             <select v-model="newCreator.platform" class="w-full px-3 py-2 rounded-lg border border-zinc-200">
-              <option value="douyin">抖音 (sec_user_id)</option>
+              <option value="douyin">抖音 (抖音号 / sec_uid / 分享链接)</option>
               <option value="xhs">小红书 (user_id)</option>
               <option value="youtube">YouTube (channel_id)</option>
             </select>
@@ -311,7 +332,7 @@ onMounted(loadCreators)
             <input
               v-model="newCreator.platform_id"
               type="text"
-              placeholder="如 MS4wLjABAAAA... 或 UC..."
+              placeholder="抖音填抖音号/sec_uid/链接；小红书填 user_id；YouTube 填 UC..."
               class="w-full px-3 py-2 rounded-lg border border-zinc-200"
             />
           </div>

@@ -49,7 +49,9 @@ class ServiceContainer:
         self.config.covers_dir.mkdir(parents=True, exist_ok=True)
 
         self.db = SQLiteCoordinator(self.config.db_path, clock=self.clock)
-        self.media_fetcher = media_fetcher or SafeMediaFetcher()
+        self.media_fetcher = media_fetcher or SafeMediaFetcher(
+            allow_fake_ip_proxy=self.config.allow_fake_ip_proxy,
+        )
 
         self.settings_service = SettingsService(
             self.db,
