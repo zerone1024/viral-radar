@@ -95,16 +95,38 @@ async function handleRegrade() {
   }
 }
 
+async function pollAnalysisResult(targetId: number, level: 'L1' | 'L2') {
+  for (let i = 0; i < 40; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 1500))
+    if (workId.value !== targetId) return
+    await loadDetail(true)
+    const d = detail.value
+    if (!d || d.work.id !== targetId) return
+    const q = level === 'L1' ? d.l1_state?.queue : d.l2_state?.queue
+    if (level === 'L1' && d.l1_analysis && (!q || q.status === 'completed')) {
+      notify('DeepSeek L1 快评已完成')
+      return
+    }
+    if (level === 'L2' && d.l2_analysis && (!q || q.status === 'completed')) {
+      notify('DeepSeek L2 深度拆解已完成并同步至页面')
+      return
+    }
+    if (q && (q.status === 'failed' || q.status === 'cancelled')) {
+      notify(`${level} 分析未完成（${q.status}${q.error_message ? `: ${q.error_message}` : ''}）`)
+      return
+    }
+  }
+}
+
 async function handleRunL1() {
   const targetId = loadedWorkId.value
   if (!targetId || targetId !== workId.value) return
   try {
     await apiClient.triggerWorkL1(targetId)
     if (workId.value === targetId) {
-      notify('L1 快评任务已入队')
-      setTimeout(() => {
-        if (workId.value === targetId) loadDetail(true)
-      }, 700)
+      notify('L1 快评已提交 DeepSeek，正在生成...')
+      await loadDetail(true)
+      pollAnalysisResult(targetId, 'L1')
     }
   } catch (err: any) {
     if (workId.value === targetId) {
@@ -120,8 +142,9 @@ async function handleEnqueueL2() {
   try {
     await apiClient.triggerWorkL2(targetId)
     if (workId.value === targetId) {
-      notify('L2 深度拆解已升级为手动待办，等待外部 L2 Worker 认领')
+      notify('L2 深度拆解已入队，正在等待 DeepSeek 执行并回写...')
       await loadDetail(true)
+      pollAnalysisResult(targetId, 'L2')
     }
   } catch (err: any) {
     if (workId.value === targetId) notify(`L2 入队失败: ${err?.message}`)

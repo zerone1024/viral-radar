@@ -75,8 +75,11 @@ class AppConfig:
     whisper_model: str = "whisper-1"
     whisper_cli_bin: str = ""
 
-    # L2 external reference env
+    # L2 external / optional inline runner env
+    l2_inline_auto_run: bool = False
     l2_llm_api_key: str = ""
+    l2_llm_base_url: str = "https://api.deepseek.com/v1"
+    l2_llm_model: str = "deepseek-v4-pro"
     openai_api_key: str = ""
 
     # Runtime worker switches (useful for controlled unit tests)
@@ -126,7 +129,10 @@ class AppConfig:
             whisper_base_url=(e.get("WHISPER_BASE_URL", "https://api.openai.com/v1") or "https://api.openai.com/v1").strip().rstrip("/"),
             whisper_model=(e.get("WHISPER_MODEL", "whisper-1") or "whisper-1").strip(),
             whisper_cli_bin=(e.get("WHISPER_CLI_BIN", "") or "").strip(),
+            l2_inline_auto_run=_parse_bool(e.get("L2_INLINE_AUTO_RUN"), False),
             l2_llm_api_key=(e.get("L2_LLM_API_KEY", "") or "").strip(),
+            l2_llm_base_url=(e.get("L2_LLM_BASE_URL", "https://api.deepseek.com/v1") or "https://api.deepseek.com/v1").strip().rstrip("/"),
+            l2_llm_model=(e.get("L2_LLM_MODEL", "deepseek-v4-pro") or "deepseek-v4-pro").strip(),
             openai_api_key=(e.get("OPENAI_API_KEY", "") or "").strip(),
             enable_background_workers=_parse_bool(e.get("ENABLE_BACKGROUND_WORKERS"), True),
             enable_scheduler=_parse_bool(e.get("ENABLE_SCHEDULER"), True),
@@ -149,6 +155,10 @@ class AppConfig:
     @property
     def effective_l1_api_key(self) -> str:
         return self.deepseek_api_key or self.llm_api_key
+
+    @property
+    def effective_l2_api_key(self) -> str:
+        return self.l2_llm_api_key or self.deepseek_api_key or self.llm_api_key or self.openai_api_key
 
     def is_qushuiyin_url_ready(self) -> bool:
         return is_real_configured_endpoint_url(self.qushuiyin_api_url)

@@ -12,11 +12,13 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api.router import api_router
 from app.core.auth import FourChannelAuthMiddleware
+from app.analyzers.l2_openai import run_l2_openai_analysis
 from app.core.clock import Clock
 from app.core.config import AppConfig
 from app.core.redaction import SecretRedactor, install_logging_redaction
 from app.core.safe_media import SafeMediaFetcher
 from app.db.sqlite import SQLiteCoordinator
+from app.schemas.api import L2FailPayload
 from app.services.demo_seed_service import DemoSeedService
 from app.services.ingestion_service import IngestionService
 from app.services.l1_service import L1Service
@@ -114,6 +116,38 @@ class ServiceContainer:
     def wake_workers(self) -> None:
         self._wake_event.set()
 
+    def _process_one_inline_l2(self) -> bool:
+        """Optional inline L2 deep-analysis consumer (enabled only when L2_INLINE_AUTO_RUN=true)."""
+        api_key = self.config.effective_l2_api_key
+        if not self.config.l2_inline_auto_run or not api_key:
+            return False
+        claimed = self.l2_service.claim_tasks(worker_id="inline-l2-deepseek", limit=1)
+        tasks = claimed.get("tasks") or []
+        if not tasks:
+            return False
+        task = tasks[0]
+        queue_id = int(task["queue_id"])
+        lease_token = str(task["lease_token"])
+        try:
+            payload = run_l2_openai_analysis(
+                task,
+                base_url=self.config.l2_llm_base_url,
+                api_key=api_key,
+                model=self.config.l2_llm_model,
+            )
+            self.l2_service.submit_result(queue_id, payload)
+        except Exception as exc:
+            err_msg = self.redactor.redact_text(f"{type(exc).__name__}: {exc}")
+            logger.error("Inline L2 analysis failed for queue #%s: %s", queue_id, err_msg)
+            try:
+                self.l2_service.report_failure(
+                    queue_id,
+                    L2FailPayload(lease_token=lease_token, error_message=err_msg),
+                )
+            except Exception:
+                pass
+        return True
+
     def _background_worker_loop(self) -> None:
         while not self._stop_event.is_set():
             did_work = False
@@ -126,6 +160,8 @@ class ServiceContainer:
                     did_work = True
                 if self.config.enable_lease_reaper:
                     self.l2_service.reap_expired_leases()
+                if self._process_one_inline_l2():
+                    did_work = True
             except Exception as exc:
                 logger.error("Background worker error: %s", self.redactor.redact_text(str(exc)))
 

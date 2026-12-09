@@ -643,7 +643,9 @@ async def trigger_work_l1(request: Request, work_id: int = Path(..., ge=1)):
 async def trigger_work_l2(request: Request, work_id: int = Path(..., ge=1)) -> dict[str, Any]:
     container = request.app.state.container
     try:
-        return await asyncio.to_thread(container.l2_service.enqueue_manual_l2, work_id)
+        res = await asyncio.to_thread(container.l2_service.enqueue_manual_l2, work_id)
+        container.wake_workers()
+        return res
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="work_not_found") from exc
 
