@@ -124,7 +124,7 @@ def parse_resolved_env(path: Path) -> dict[str, str]:
         out[k] = v
     return out
 
-def unescape_compose_rendered(val: str | None) -> str:
+def unescape_compose_rendered(val) -> str:
     # [R3-P1-02]: Official Compose v2 (`compose-go`) serializes literal `$` as `$$` in `config --format json`
     # so rendered models remain re-consumable without second-pass variable interpolation.
     if val is None:
