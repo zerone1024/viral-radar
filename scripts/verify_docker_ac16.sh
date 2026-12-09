@@ -92,6 +92,7 @@ chmod 600 "$ENV_FILE"
 COMPOSE_A="$COMPOSE_BIN -p $PROJ --env-file $ENV_FILE -f docker-compose.base.yml -f docker-compose.yml"
 
 echo "[1/7] Verifying clean port isolation & literal env resolution across Mode A, Mode B, and Mode C..."
+$COMPOSE_A config --environment > "$TMP_DIR/mode_a.env.resolved"
 $COMPOSE_A config --format json > "$TMP_DIR/mode_a.json"
 $COMPOSE_BIN -p "$PROJ" --env-file "$ENV_FILE" -f docker-compose.base.yml -f docker-compose.acme.yml config --format json > "$TMP_DIR/mode_b.json"
 $COMPOSE_BIN -p "$PROJ" --env-file "$ENV_FILE" -f docker-compose.base.yml -f docker-compose.upstream-tls.yml config --format json > "$TMP_DIR/mode_c.json"
@@ -109,6 +110,26 @@ expected_worker_tok = sys.argv[5]
 
 def load_cfg(name: str) -> dict:
     return json.loads((tmp_dir / name).read_text(encoding="utf-8"))
+
+def parse_resolved_env(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        if len(v) >= 2 and ((v[0] == "'" and v[-1] == "'") or (v[0] == '"' and v[-1] == '"')):
+            v = v[1:-1]
+        out[k] = v
+    return out
+
+def unescape_compose_rendered(val: str | None) -> str:
+    # [R3-P1-02]: Official Compose v2 (`compose-go`) serializes literal `$` as `$$` in `config --format json`
+    # so rendered models remain re-consumable without second-pass variable interpolation.
+    if val is None:
+        return ""
+    return str(val).replace("$$", "$")
 
 def env_dict(svc: dict) -> dict[str, str]:
     raw = svc.get("environment") or {}
@@ -133,6 +154,17 @@ def ports_of(data: dict, label: str) -> set[str]:
             out.add(str(p))
     return out
 
+# 1) Verify raw 60-char environment resolution via `config --environment`
+resolved_vars = parse_resolved_env(tmp_dir / "mode_a.env.resolved")
+assert resolved_vars.get("BASIC_AUTH_USER") == expected_user, f"Env BASIC_AUTH_USER mismatch: {resolved_vars.get('BASIC_AUTH_USER')}"
+assert resolved_vars.get("BASIC_AUTH_HASH") == expected_hash and len(resolved_vars["BASIC_AUTH_HASH"]) == 60, (
+    f"Resolved BASIC_AUTH_HASH mismatch: len={len(resolved_vars.get('BASIC_AUTH_HASH', ''))}"
+)
+assert resolved_vars.get("WORKER_API_TOKEN", "") == expected_worker_tok, (
+    f"Resolved WORKER_API_TOKEN unexpected override (len={len(resolved_vars.get('WORKER_API_TOKEN', ''))})"
+)
+
+# 2) Verify clean port isolation across Mode A, Mode B, and Mode C
 cfg_a = load_cfg("mode_a.json")
 cfg_b = load_cfg("mode_b.json")
 cfg_c = load_cfg("mode_c.json")
@@ -144,13 +176,18 @@ assert pa == {f"127.0.0.1:{free_port}:443"}, f"Mode A ports dirty: {pa}"
 assert all(not x.endswith(f"{free_port}:443") for x in pb) and len(pb) == 2, f"Mode B ports dirty: {pb}"
 assert pc == {"127.0.0.1:18080:80"}, f"Mode C ports dirty: {pc}"
 
+# 3) Verify service environment bindings in `config --format json` (accounting for Compose `$$` escaping)
 proxy_env = env_dict(cfg_a["services"]["proxy"])
 backend_env = env_dict(cfg_a["services"]["backend"])
-assert proxy_env.get("BASIC_AUTH_USER") == expected_user, f"BASIC_AUTH_USER mismatch: {proxy_env.get('BASIC_AUTH_USER')}"
-assert proxy_env.get("BASIC_AUTH_HASH") == expected_hash and len(proxy_env["BASIC_AUTH_HASH"]) == 60, (
-    f"BASIC_AUTH_HASH truncated or corrupted by Compose interpolation: len={len(proxy_env.get('BASIC_AUTH_HASH', ''))}"
+raw_proxy_hash = proxy_env.get("BASIC_AUTH_HASH", "")
+unescaped_proxy_hash = unescape_compose_rendered(raw_proxy_hash)
+assert unescape_compose_rendered(proxy_env.get("BASIC_AUTH_USER")) == expected_user, (
+    f"BASIC_AUTH_USER mismatch: {proxy_env.get('BASIC_AUTH_USER')}"
 )
-assert backend_env.get("WORKER_API_TOKEN") == expected_worker_tok, (
+assert raw_proxy_hash in (expected_hash, expected_hash.replace("$", "$$")) and unescaped_proxy_hash == expected_hash and len(unescaped_proxy_hash) == 60, (
+    f"BASIC_AUTH_HASH truncated or corrupted by Compose interpolation: raw_len={len(raw_proxy_hash)}, unescaped_len={len(unescaped_proxy_hash)}"
+)
+assert unescape_compose_rendered(backend_env.get("WORKER_API_TOKEN")) == expected_worker_tok, (
     f"WORKER_API_TOKEN unexpected override (len={len(backend_env.get('WORKER_API_TOKEN', ''))})"
 )
 print("Port isolation and literal 60-char bcrypt / empty WORKER_API_TOKEN resolution verified.")
@@ -180,27 +217,59 @@ lines = [
 p.write_text("\n".join(lines) + "\n", encoding="utf-8")
 PY
 
+$COMPOSE_A config --environment > "$TMP_DIR/mode_a_paired_empty_tok.env"
 $COMPOSE_A config --format json > "$TMP_DIR/mode_a_paired_empty_tok.json"
-python3 - "$TMP_DIR/mode_a_paired_empty_tok.json" "$FREE_PORT" "$ADMIN_USER" "$PAIRED_HASH" "" <<'PY'
+python3 - "$TMP_DIR/mode_a_paired_empty_tok.json" "$TMP_DIR/mode_a_paired_empty_tok.env" "$FREE_PORT" "$ADMIN_USER" "$PAIRED_HASH" "" <<'PY'
 import json
 import sys
 from pathlib import Path
 
 data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-free_port, expected_user, expected_hash, expected_tok = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
-proxy_env = data["services"]["proxy"]["environment"]
-backend_env = data["services"]["backend"]["environment"]
+env_lines = Path(sys.argv[2]).read_text(encoding="utf-8").splitlines()
+free_port, expected_user, expected_hash, expected_tok = sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]
+
+resolved_vars = {}
+for raw in env_lines:
+    line = raw.strip()
+    if line and not line.startswith("#") and "=" in line:
+        k, v = line.split("=", 1)
+        v = v.strip()
+        if len(v) >= 2 and ((v[0] == "'" and v[-1] == "'") or (v[0] == '"' and v[-1] == '"')):
+            v = v[1:-1]
+        resolved_vars[k.strip()] = v
+
+def env_dict(svc: dict) -> dict[str, str]:
+    raw = svc.get("environment") or {}
+    if isinstance(raw, dict):
+        return {str(k): ("" if v is None else str(v)) for k, v in raw.items()}
+    out = {}
+    for item in raw:
+        k, _, v = str(item).partition("=")
+        out[k] = v
+    return out
+
+def unescape_compose_rendered(val) -> str:
+    return "" if val is None else str(val).replace("$$", "$")
+
+assert resolved_vars.get("BASIC_AUTH_HASH") == expected_hash and len(resolved_vars["BASIC_AUTH_HASH"]) == 60
+assert resolved_vars.get("WORKER_API_TOKEN", "") == expected_tok
+
+proxy_env = env_dict(data["services"]["proxy"])
+backend_env = env_dict(data["services"]["backend"])
 ports = {f"{p.get('host_ip') or '0.0.0.0'}:{p['published']}:{p['target']}" for p in data["services"]["proxy"]["ports"]}
 assert ports == {f"127.0.0.1:{free_port}:443"}, f"Unexpected Mode A ports: {ports}"
-assert proxy_env.get("BASIC_AUTH_USER") == expected_user
-assert proxy_env.get("BASIC_AUTH_HASH") == expected_hash and len(proxy_env["BASIC_AUTH_HASH"]) == 60, (
-    f"Paired BASIC_AUTH_HASH corrupted after Compose parse: len={len(proxy_env.get('BASIC_AUTH_HASH', ''))}"
+assert unescape_compose_rendered(proxy_env.get("BASIC_AUTH_USER")) == expected_user
+raw_h = str(proxy_env.get("BASIC_AUTH_HASH") or "")
+unesc_h = unescape_compose_rendered(raw_h)
+assert raw_h in (expected_hash, expected_hash.replace("$", "$$")) and unesc_h == expected_hash and len(unesc_h) == 60, (
+    f"Paired BASIC_AUTH_HASH corrupted after Compose parse: raw_len={len(raw_h)}, unescaped_len={len(unesc_h)}"
 )
-assert (backend_env.get("WORKER_API_TOKEN") or "") == expected_tok, "WORKER_API_TOKEN must be empty for 503 pre-check"
+assert unescape_compose_rendered(backend_env.get("WORKER_API_TOKEN")) == expected_tok, "WORKER_API_TOKEN must be empty for 503 pre-check"
 PY
 
 echo "[3/7] Starting ephemeral Mode A stack on https://localhost:${FREE_PORT} (loopback only)..."
 $COMPOSE_A up -d
+[ "$($COMPOSE_A exec -T proxy sh -c 'printf "%s" "$BASIC_AUTH_HASH"')" = "$PAIRED_HASH" ]
 
 CA_CERT="$TMP_DIR/caddy_root.crt"
 for _ in $(seq 1 40); do
@@ -239,16 +308,48 @@ lines = [
 p.write_text("\n".join(lines) + "\n", encoding="utf-8")
 PY
 
+$COMPOSE_A config --environment > "$TMP_DIR/mode_a_paired_active_tok.env"
 $COMPOSE_A config --format json > "$TMP_DIR/mode_a_paired_active_tok.json"
-python3 - "$TMP_DIR/mode_a_paired_active_tok.json" "$PAIRED_HASH" "$RAND_WORKER_TOK" <<'PY'
+python3 - "$TMP_DIR/mode_a_paired_active_tok.json" "$TMP_DIR/mode_a_paired_active_tok.env" "$PAIRED_HASH" "$RAND_WORKER_TOK" <<'PY'
 import json
 import sys
 from pathlib import Path
 
 data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-expected_hash, expected_tok = sys.argv[2], sys.argv[3]
-assert data["services"]["proxy"]["environment"].get("BASIC_AUTH_HASH") == expected_hash
-assert data["services"]["backend"]["environment"].get("WORKER_API_TOKEN") == expected_tok
+env_lines = Path(sys.argv[2]).read_text(encoding="utf-8").splitlines()
+expected_hash, expected_tok = sys.argv[3], sys.argv[4]
+
+resolved_vars = {}
+for raw in env_lines:
+    line = raw.strip()
+    if line and not line.startswith("#") and "=" in line:
+        k, v = line.split("=", 1)
+        v = v.strip()
+        if len(v) >= 2 and ((v[0] == "'" and v[-1] == "'") or (v[0] == '"' and v[-1] == '"')):
+            v = v[1:-1]
+        resolved_vars[k.strip()] = v
+
+def env_dict(svc: dict) -> dict[str, str]:
+    raw = svc.get("environment") or {}
+    if isinstance(raw, dict):
+        return {str(k): ("" if v is None else str(v)) for k, v in raw.items()}
+    out = {}
+    for item in raw:
+        k, _, v = str(item).partition("=")
+        out[k] = v
+    return out
+
+def unescape_compose_rendered(val) -> str:
+    return "" if val is None else str(val).replace("$$", "$")
+
+assert resolved_vars.get("BASIC_AUTH_HASH") == expected_hash and len(resolved_vars["BASIC_AUTH_HASH"]) == 60
+assert resolved_vars.get("WORKER_API_TOKEN") == expected_tok
+
+proxy_env = env_dict(data["services"]["proxy"])
+backend_env = env_dict(data["services"]["backend"])
+raw_h = str(proxy_env.get("BASIC_AUTH_HASH") or "")
+assert raw_h in (expected_hash, expected_hash.replace("$", "$$")) and unescape_compose_rendered(raw_h) == expected_hash
+assert unescape_compose_rendered(backend_env.get("WORKER_API_TOKEN")) == expected_tok
 PY
 
 $COMPOSE_A up -d backend

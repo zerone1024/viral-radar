@@ -289,6 +289,9 @@ class DemoSeedService:
             ).rowcount
             del_creators = conn.execute("DELETE FROM creators WHERE is_demo = 1").rowcount
             conn.execute("DELETE FROM scan_log WHERE is_demo_domain = 1")
+            # [R3-P1-03]: Atomically purge demo-domain batch checkpoints (`batch_meta:1:*`) so explicit
+            # re-import of the same demo batch after demo clear inserts works normally (keeping `batch_meta:0:*` untouched)
+            conn.execute("DELETE FROM app_settings WHERE key LIKE 'batch_meta:1:%'")
             kept_works = conn.execute(
                 "SELECT COUNT(*) AS cnt FROM works WHERE is_demo = 1 AND is_protected_asset = 1"
             ).fetchone()["cnt"]

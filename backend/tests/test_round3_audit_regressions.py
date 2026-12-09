@@ -1196,6 +1196,12 @@ def get_var_allow_empty(name: str) -> str:
         return os.environ[name]
     return file_env.get(name, "")
 
+if "--environment" in args:
+    for ek, ev in sorted(file_env.items()):
+        actual = os.environ.get(ek, ev)
+        print(f"{ek}={actual}")
+    sys.exit(0)
+
 is_acme = any("acme" in f for f in compose_files)
 is_upstream = any("upstream-tls" in f for f in compose_files)
 if is_acme:
@@ -1205,19 +1211,23 @@ elif is_upstream:
 else:
     ports = [{"host_ip": get_var("PROXY_BIND_ADDR", "0.0.0.0"), "published": get_var("PROXY_HTTPS_PORT", "8443"), "target": 443}]
 
+def compose_escape(s: str) -> str:
+    # Official Compose v2.39.4 serializes literal `$` as `$$` in `config --format json`
+    return s.replace("$", "$$")
+
 out = {
     "services": {
         "proxy": {
             "ports": ports,
             "environment": {
-                "BASIC_AUTH_USER": get_var("BASIC_AUTH_USER", "admin"),
-                "BASIC_AUTH_HASH": get_var_allow_empty("BASIC_AUTH_HASH"),
+                "BASIC_AUTH_USER": compose_escape(get_var("BASIC_AUTH_USER", "admin")),
+                "BASIC_AUTH_HASH": compose_escape(get_var_allow_empty("BASIC_AUTH_HASH")),
             },
         },
         "backend": {
             "ports": [],
             "environment": {
-                "WORKER_API_TOKEN": get_var_allow_empty("WORKER_API_TOKEN"),
+                "WORKER_API_TOKEN": compose_escape(get_var_allow_empty("WORKER_API_TOKEN")),
             },
         },
         "backup": {"ports": []},

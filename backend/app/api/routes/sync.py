@@ -137,6 +137,7 @@ def _sync_transcripts_sync(container, payload: SyncTranscriptsPayload) -> dict[s
 
     scan_id = int(claim["scan_id"])
     already_succeeded_keys: set[str] = set(claim.get("succeeded_keys") or set())
+    legacy_partial_recovery = bool(claim.get("legacy_partial_recovery"))
     meta_key: str | None = claim.get("meta_key")
 
     updated = 0
@@ -175,11 +176,22 @@ def _sync_transcripts_sync(container, payload: SyncTranscriptsPayload) -> dict[s
                     continue
                 wid = int(wrow["id"])
                 cur_tr = conn.execute(
-                    "SELECT id, source FROM transcripts WHERE work_id = ?",
+                    "SELECT id, status, source, content FROM transcripts WHERE work_id = ?",
                     (wid,),
                 ).fetchone()
                 if cur_tr and cur_tr["source"] == "manual":
                     preserved_manual += 1
+                    newly_succeeded_keys.append(item_key)
+                    continue
+                if (
+                    legacy_partial_recovery
+                    and cur_tr
+                    and cur_tr["status"] == "completed"
+                    and bool(str(cur_tr["content"] or "").strip())
+                ):
+                    # [R3-P1-01]: Upgraded partial transcript batch lacking pre-upgrade `batch_meta` preserves
+                    # already-completed transcripts (including newer updates) and backfills only missing items.
+                    skipped_already_succeeded += 1
                     newly_succeeded_keys.append(item_key)
                     continue
                 conn.execute(

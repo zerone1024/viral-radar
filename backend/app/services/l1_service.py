@@ -23,6 +23,7 @@ from app.services.ingestion_service import enqueue_or_promote_manual_task_in_tx
 from app.services.recovery_service import (
     LedgerCorruptedError,
     compute_effective_completed_count_readonly,
+    load_l1_completion_vouchers_in_conn,
     load_or_init_l1_ledger_in_conn,
     reconcile_l1_completion_ledger_in_conn,
     record_l1_completion_voucher_in_conn,
@@ -665,19 +666,40 @@ class L1Service:
                     return {"status": "reservation_not_found", "duplicate": True}
 
                 if target_call.get("status") != "reserved":
-                    # [R2-P0-05]: Monetary settlement is idempotently deduplicated, AND if completion_date's
-                    # ledger was previously corrupted and has now been restored, backfill `completed_count` once!
+                    # [R2-P0-05] & [R3-P0-03]: Monetary settlement is idempotently deduplicated, AND completion
+                    # count backfill ONLY runs for the exact `reservation_id` that actually succeeded (never for
+                    # a failed/orphaned attempt whose queue row later completed under a different retry reservation).
                     prev_comp_date = str(target_call.get("completion_date") or "").strip()
-                    prev_succeeded = bool(target_call.get("completion_succeeded"))
-                    if not prev_succeeded:
+                    raw_flag = target_call.get("completion_succeeded")
+                    if raw_flag is False or target_call.get("status") == "unconfirmed_settled":
+                        prev_succeeded = False
+                    elif raw_flag is True:
+                        prev_succeeded = True
+                    else:
+                        prev_succeeded = False
                         q_existing = conn.execute(
-                            "SELECT status, completed_date FROM analysis_queue WHERE id = ?",
+                            "SELECT status, attempts, completed_date, completed_lease_token FROM analysis_queue WHERE id = ?",
                             (queue_id,),
                         ).fetchone()
-                        if q_existing and q_existing["status"] == "completed":
+                        cand_date = prev_comp_date or (
+                            str(q_existing["completed_date"])
+                            if (q_existing and q_existing["completed_date"])
+                            else ""
+                        )
+                        if cand_date and reservation_id in load_l1_completion_vouchers_in_conn(conn, cand_date):
                             prev_succeeded = True
-                            if not prev_comp_date and q_existing["completed_date"]:
-                                prev_comp_date = str(q_existing["completed_date"])
+                            prev_comp_date = cand_date
+                        elif q_existing and q_existing["status"] == "completed" and cand_date:
+                            q_tok = str(q_existing["completed_lease_token"] or "").strip()
+                            if q_tok:
+                                if q_tok == reservation_id:
+                                    prev_succeeded = True
+                                    prev_comp_date = cand_date
+                            elif bool(target_call.get("completion_date")) and int(q_existing["attempts"] or 0) == int(
+                                target_call.get("attempt_no") or -1
+                            ):
+                                prev_succeeded = True
+                                prev_comp_date = cand_date
 
                     reconciled_on_replay = False
                     if prev_succeeded and prev_comp_date:
@@ -724,10 +746,15 @@ class L1Service:
             if not qrow:
                 reconciled_on_replay = False
                 q_done = conn.execute(
-                    "SELECT status, completed_date FROM analysis_queue WHERE id = ?",
+                    "SELECT status, completed_date, completed_lease_token FROM analysis_queue WHERE id = ?",
                     (queue_id,),
                 ).fetchone()
-                if q_done and q_done["status"] == "completed" and q_done["completed_date"]:
+                if (
+                    q_done
+                    and q_done["status"] == "completed"
+                    and q_done["completed_date"]
+                    and str(q_done["completed_lease_token"] or "").strip() == str(reservation_id).strip()
+                ):
                     c_date = str(q_done["completed_date"])
                     record_l1_completion_voucher_in_conn(conn, c_date, reservation_id, now_iso)
                     try:

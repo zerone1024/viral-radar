@@ -341,15 +341,33 @@ class IngestionService:
             now_iso = self._clock.now_shanghai_iso()
             meta_key: str | None = None
             succeeded_keys: set[str] = set()
+            legacy_partial_recovery = False
 
             if clean_batch_id is not None:
                 existing = conn.execute(
-                    "SELECT id, status FROM scan_log "
+                    "SELECT id, status, total_creators, success_count FROM scan_log "
                     "WHERE COALESCE(is_demo_domain, -1) = ? AND scope = ? AND external_batch_id = ? "
                     "  AND status IN ('pending', 'running', 'completed') "
                     "ORDER BY id DESC LIMIT 1",
                     (int(is_demo), canonical_scope, clean_batch_id),
                 ).fetchone()
+                if (
+                    existing is not None
+                    and canonical_scope == "sync:transcripts"
+                    and str(existing["status"]) == "completed"
+                    and int(existing["total_creators"] or 0) > 0
+                    and int(existing["success_count"] or 0) < int(existing["total_creators"] or 0)
+                ):
+                    # [R3-P1-01]: Runtime safeguard for legacy `7fbde98` transcript batches with unsatisfied works
+                    ex_succ = max(0, int(existing["success_count"] or 0))
+                    ex_tot = max(0, int(existing["total_creators"] or 0))
+                    re_st = "completed_with_errors" if ex_succ > 0 else "failed"
+                    conn.execute(
+                        "UPDATE scan_log SET status = ?, error_count = MAX(error_count, ?) WHERE id = ?",
+                        (re_st, ex_tot - ex_succ, int(existing["id"])),
+                    )
+                    existing = None
+
                 if existing is not None:
                     ex_status = str(existing["status"])
                     return {
@@ -360,6 +378,7 @@ class IngestionService:
                         "deduplicated_batch": True,
                         "effective_observed_at": normalize_observed_at(requested_observed_at, now_iso),
                         "succeeded_keys": set(),
+                        "legacy_partial_recovery": False,
                         "meta_key": None,
                     }
 
@@ -379,11 +398,19 @@ class IngestionService:
                     raw_keys = meta_obj.get("succeeded_keys")
                     if isinstance(raw_keys, list):
                         succeeded_keys = {str(k) for k in raw_keys if str(k)}
+                    legacy_partial_recovery = bool(meta_obj.get("legacy_partial_recovery"))
                 else:
                     hist_row = conn.execute(
-                        "SELECT COALESCE(started_at, created_at) AS first_ts FROM scan_log "
+                        "SELECT COALESCE(started_at, created_at) AS first_ts, "
+                        "       COALESCE(success_count, 0) AS first_succ "
+                        "FROM scan_log "
                         "WHERE COALESCE(is_demo_domain, -1) = ? AND scope = ? AND external_batch_id = ? "
                         "ORDER BY id ASC LIMIT 1",
+                        (int(is_demo), canonical_scope, clean_batch_id),
+                    ).fetchone()
+                    max_succ_row = conn.execute(
+                        "SELECT COALESCE(MAX(success_count), 0) AS max_succ FROM scan_log "
+                        "WHERE COALESCE(is_demo_domain, -1) = ? AND scope = ? AND external_batch_id = ?",
                         (int(is_demo), canonical_scope, clean_batch_id),
                     ).fetchone()
                     fallback_first_ts = (
@@ -391,13 +418,25 @@ class IngestionService:
                         if (hist_row is not None and hist_row["first_ts"])
                         else now_iso
                     )
+                    legacy_partial_recovery = bool(
+                        hist_row is not None
+                        and max_succ_row is not None
+                        and int(max_succ_row["max_succ"] or 0) > 0
+                    )
                     default_obs = normalize_observed_at(requested_observed_at, fallback_first_ts)
                     conn.execute(
                         "INSERT INTO app_settings(key, value_json, updated_at) VALUES (?, ?, ?) "
                         "ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
                         (
                             meta_key,
-                            json.dumps({"default_observed_at": default_obs, "succeeded_keys": []}, ensure_ascii=False),
+                            json.dumps(
+                                {
+                                    "default_observed_at": default_obs,
+                                    "succeeded_keys": [],
+                                    "legacy_partial_recovery": legacy_partial_recovery,
+                                },
+                                ensure_ascii=False,
+                            ),
                             now_iso,
                         ),
                     )
@@ -444,6 +483,7 @@ class IngestionService:
                     "deduplicated_batch": True,
                     "effective_observed_at": effective_obs,
                     "succeeded_keys": set(),
+                    "legacy_partial_recovery": False,
                     "meta_key": None,
                 }
             return {
@@ -454,6 +494,7 @@ class IngestionService:
                 "deduplicated_batch": False,
                 "effective_observed_at": effective_obs,
                 "succeeded_keys": succeeded_keys,
+                "legacy_partial_recovery": legacy_partial_recovery,
                 "meta_key": meta_key,
             }
 

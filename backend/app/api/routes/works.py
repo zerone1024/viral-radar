@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections import defaultdict
+from datetime import datetime
 import json
 from typing import Any
 
@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException, Path, Query, Request
 from fastapi.responses import JSONResponse
 
 from app.collectors.base import StandardizedAccount, StandardizedPost
+from app.core.clock import normalize_observed_at
 from app.core.url_safety import is_valid_platform_work_url
 from app.schemas.api import ManualTranscriptPayload, TranscriptExtractPayload, WorksImportPayload
 from app.services.sop_service import format_sop_row
@@ -124,115 +125,22 @@ def execute_batch_works_import_sync(
     scope: str = "import",
 ) -> dict[str, Any]:
     """Shared batch work import handler for `/works/import`, `/sync/works`, and `/sync/import`
-    ([R2-P0-02], [R2-P0-03], [R2-P0-04]).
+    ([R2-P0-02], [R2-P0-03], [R2-P0-04], [R3-P0-02]).
     """
     is_demo_int = 1 if payload.is_demo else 0
 
-    # Normalize nested creators + flat items into deduplicated per-creator groups (preserving first-seen order)
-    grouped_map: dict[tuple[str, str], dict[str, Any]] = {}
-
-    def _merge_creator_group(
-        *,
-        platform: str,
-        platform_id: str,
-        account: StandardizedAccount,
-        explicit_observed_at: str | None,
-        posts: list[StandardizedPost],
-        post_obs: dict[str, str],
-        post_trs: dict[str, str],
-    ) -> None:
-        key = (platform, platform_id)
-        existing = grouped_map.get(key)
-        if existing is None:
-            grouped_map[key] = {
-                "platform": platform,
-                "platform_id": platform_id,
-                "account": account,
-                "explicit_observed_at": explicit_observed_at,
-                "posts": list(posts),
-                "post_obs": dict(post_obs),
-                "post_trs": dict(post_trs),
-            }
-            return
-        prev_acc: StandardizedAccount = existing["account"]
-        existing["account"] = StandardizedAccount(
-            name=account.name or prev_acc.name,
-            followers=account.followers if account.followers is not None else prev_acc.followers,
-            avatar_url=account.avatar_url or prev_acc.avatar_url,
-            profile_url=account.profile_url or prev_acc.profile_url,
-        )
-        if explicit_observed_at is not None:
-            existing["explicit_observed_at"] = explicit_observed_at
-        existing["posts"].extend(posts)
-        existing["post_obs"].update(post_obs)
-        existing["post_trs"].update(post_trs)
-
+    unique_creator_keys: list[tuple[str, str]] = []
+    seen_creator_keys: set[tuple[str, str]] = set()
     for c in payload.creators:
-        _merge_creator_group(
-            platform=c.platform,
-            platform_id=c.platform_id,
-            account=StandardizedAccount(
-                name=c.name,
-                followers=c.followers,
-                avatar_url=c.avatar_url,
-                profile_url=c.profile_url,
-            ),
-            explicit_observed_at=c.observed_at,
-            posts=[
-                StandardizedPost(
-                    id=p.id,
-                    title=p.title,
-                    create_time=p.create_time,
-                    likes=p.likes,
-                    comments=p.comments,
-                    collects=p.collects,
-                    shares=p.shares,
-                    views=p.views,
-                    content_type=p.content_type,
-                    cover_url=p.cover_url,
-                    work_url=p.work_url,
-                )
-                for p in c.posts
-            ],
-            post_obs={p.id: p.observed_at for p in c.posts if p.observed_at is not None},
-            post_trs={p.id: p.transcript for p in c.posts if p.transcript},
-        )
-
-    if payload.items:
-        by_creator: dict[tuple[str, str], list[Any]] = defaultdict(list)
-        for it in payload.items:
-            by_creator[(it.platform, it.platform_id)].append(it)
-        for (plat, pid), items in by_creator.items():
-            first = items[0]
-            _merge_creator_group(
-                platform=plat,
-                platform_id=pid,
-                account=StandardizedAccount(
-                    name=first.author_name,
-                    followers=first.followers,
-                ),
-                explicit_observed_at=None,
-                posts=[
-                    StandardizedPost(
-                        id=it.id,
-                        title=it.title,
-                        create_time=it.create_time,
-                        likes=it.likes,
-                        comments=it.comments,
-                        collects=it.collects,
-                        shares=it.shares,
-                        views=it.views,
-                        content_type=it.content_type,
-                        cover_url=it.cover_url,
-                        work_url=it.work_url,
-                    )
-                    for it in items
-                ],
-                post_obs={it.id: it.observed_at for it in items if it.observed_at is not None},
-                post_trs={it.id: it.transcript for it in items if it.transcript},
-            )
-
-    grouped = list(grouped_map.values())
+        ck = (c.platform, c.platform_id)
+        if ck not in seen_creator_keys:
+            seen_creator_keys.add(ck)
+            unique_creator_keys.append(ck)
+    for it in payload.items:
+        ck = (it.platform, it.platform_id)
+        if ck not in seen_creator_keys:
+            seen_creator_keys.add(ck)
+            unique_creator_keys.append(ck)
 
     claim = container.ingestion_service.claim_batch_in_tx(
         is_demo=is_demo_int,
@@ -240,7 +148,7 @@ def execute_batch_works_import_sync(
         trigger_type=trigger_type,
         collector_mode=container.config.collector_mode,
         batch_id=payload.batch_id,
-        total_creators=len(grouped),
+        total_creators=len(unique_creator_keys),
         requested_observed_at=payload.observed_at,
     )
     if not claim["claimed"]:
@@ -262,6 +170,155 @@ def execute_batch_works_import_sync(
     meta_key: str | None = claim.get("meta_key")
     clean_batch_id = payload.batch_id.strip() if (payload.batch_id and payload.batch_id.strip()) else None
 
+    # [R3-P0-02]: Resolve each work's effective `observed_at` (post.observed_at -> parent creator.observed_at -> batch_obs)
+    # BEFORE merging same-creator groups, selecting the newest observation per business key and per creator profile!
+    creator_accum: dict[tuple[str, str], dict[str, Any]] = {
+        ck: {"account_cands": [], "posts_by_id": {}} for ck in unique_creator_keys
+    }
+    seq_counter = 0
+
+    def _record_work_candidate(
+        acc_bucket: dict[str, Any],
+        *,
+        post_obj: StandardizedPost,
+        eff_post_obs: str,
+        transcript_text: str | None,
+    ) -> None:
+        nonlocal seq_counter
+        seq_counter += 1
+        eff_dt = datetime.fromisoformat(eff_post_obs)
+        clean_tr = transcript_text if transcript_text else None
+        posts_by_id: dict[str, dict[str, Any]] = acc_bucket["posts_by_id"]
+        prev = posts_by_id.get(post_obj.id)
+        if prev is None:
+            posts_by_id[post_obj.id] = {
+                "first_seq": seq_counter,
+                "win_seq": seq_counter,
+                "dt": eff_dt,
+                "obs_iso": eff_post_obs,
+                "post": post_obj,
+                "transcript": clean_tr,
+            }
+            return
+        if (eff_dt, seq_counter) > (prev["dt"], prev["win_seq"]):
+            prev["win_seq"] = seq_counter
+            prev["dt"] = eff_dt
+            prev["obs_iso"] = eff_post_obs
+            prev["post"] = post_obj
+            prev["transcript"] = clean_tr or prev["transcript"]
+        else:
+            if not prev["transcript"] and clean_tr:
+                prev["transcript"] = clean_tr
+
+    for c in payload.creators:
+        seq_counter += 1
+        ck = (c.platform, c.platform_id)
+        bucket = creator_accum[ck]
+        parent_obs = normalize_observed_at(c.observed_at, batch_obs)
+        parent_dt = datetime.fromisoformat(parent_obs)
+        bucket["account_cands"].append(
+            (
+                parent_dt,
+                seq_counter,
+                parent_obs,
+                StandardizedAccount(
+                    name=c.name,
+                    followers=c.followers,
+                    avatar_url=c.avatar_url,
+                    profile_url=c.profile_url,
+                ),
+            )
+        )
+        for p in c.posts:
+            eff_p_obs = normalize_observed_at(p.observed_at, parent_obs)
+            _record_work_candidate(
+                bucket,
+                post_obj=StandardizedPost(
+                    id=p.id,
+                    title=p.title,
+                    create_time=p.create_time,
+                    likes=p.likes,
+                    comments=p.comments,
+                    collects=p.collects,
+                    shares=p.shares,
+                    views=p.views,
+                    content_type=p.content_type,
+                    cover_url=p.cover_url,
+                    work_url=p.work_url,
+                ),
+                eff_post_obs=eff_p_obs,
+                transcript_text=p.transcript,
+            )
+
+    if payload.items:
+        for it in payload.items:
+            seq_counter += 1
+            ck = (it.platform, it.platform_id)
+            bucket = creator_accum[ck]
+            eff_it_obs = normalize_observed_at(it.observed_at, batch_obs)
+            eff_it_dt = datetime.fromisoformat(eff_it_obs)
+            bucket["account_cands"].append(
+                (
+                    eff_it_dt,
+                    seq_counter,
+                    eff_it_obs,
+                    StandardizedAccount(
+                        name=it.author_name,
+                        followers=it.followers,
+                    ),
+                )
+            )
+            _record_work_candidate(
+                bucket,
+                post_obj=StandardizedPost(
+                    id=it.id,
+                    title=it.title,
+                    create_time=it.create_time,
+                    likes=it.likes,
+                    comments=it.comments,
+                    collects=it.collects,
+                    shares=it.shares,
+                    views=it.views,
+                    content_type=it.content_type,
+                    cover_url=it.cover_url,
+                    work_url=it.work_url,
+                ),
+                eff_post_obs=eff_it_obs,
+                transcript_text=it.transcript,
+            )
+
+    grouped: list[dict[str, Any]] = []
+    for plat, pid in unique_creator_keys:
+        bucket = creator_accum[(plat, pid)]
+        sorted_cands = sorted(bucket["account_cands"], key=lambda x: (x[0], x[1]), reverse=True)
+        win_name = next((acc.name for _, _, _, acc in sorted_cands if acc.name), "")
+        win_avatar = next((acc.avatar_url for _, _, _, acc in sorted_cands if acc.avatar_url), "")
+        win_profile = next((acc.profile_url for _, _, _, acc in sorted_cands if acc.profile_url), "")
+        follower_cand = next(((obs_iso, acc.followers) for _, _, obs_iso, acc in sorted_cands if acc.followers is not None), None)
+        if follower_cand is not None:
+            creator_obs_iso, win_followers = follower_cand
+        else:
+            creator_obs_iso = sorted_cands[0][2] if sorted_cands else batch_obs
+            win_followers = None
+
+        ordered_posts = sorted(bucket["posts_by_id"].values(), key=lambda e: e["first_seq"])
+        grouped.append(
+            {
+                "platform": plat,
+                "platform_id": pid,
+                "account": StandardizedAccount(
+                    name=win_name,
+                    followers=win_followers,
+                    avatar_url=win_avatar,
+                    profile_url=win_profile,
+                ),
+                "creator_observed_at": creator_obs_iso,
+                "posts": [e["post"] for e in ordered_posts],
+                "post_obs": {e["post"].id: e["obs_iso"] for e in ordered_posts},
+                "post_trs": {e["post"].id: e["transcript"] for e in ordered_posts if e["transcript"]},
+            }
+        )
+
     success_count = 0
     skipped_already_succeeded = 0
     error_count = 0
@@ -277,7 +334,6 @@ def execute_batch_works_import_sync(
             if item_key in already_succeeded_keys:
                 skipped_already_succeeded += 1
                 continue
-            creator_obs = g["explicit_observed_at"] if g["explicit_observed_at"] is not None else batch_obs
             try:
                 res = container.ingestion_service.ingest_creator_batch(
                     is_demo=is_demo_int,
@@ -285,7 +341,7 @@ def execute_batch_works_import_sync(
                     platform_id=g["platform_id"],
                     account=g["account"],
                     posts=g["posts"],
-                    batch_observed_at=creator_obs,
+                    batch_observed_at=g["creator_observed_at"],
                     batch_id=clean_batch_id,
                     post_observed_overrides=g["post_obs"],
                     post_transcripts=g["post_trs"],
