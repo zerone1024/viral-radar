@@ -74,6 +74,9 @@ class AppConfig:
     whisper_base_url: str = "https://api.openai.com/v1"
     whisper_model: str = "whisper-1"
     whisper_cli_bin: str = ""
+    mlx_whisper_bin: str = ""
+    mlx_whisper_model: str = "mlx-community/whisper-large-v3-turbo"
+    ffmpeg_bin: str = "ffmpeg"
 
     # L2 external / optional inline runner env
     l2_inline_auto_run: bool = False
@@ -129,6 +132,12 @@ class AppConfig:
             whisper_base_url=(e.get("WHISPER_BASE_URL", "https://api.openai.com/v1") or "https://api.openai.com/v1").strip().rstrip("/"),
             whisper_model=(e.get("WHISPER_MODEL", "whisper-1") or "whisper-1").strip(),
             whisper_cli_bin=(e.get("WHISPER_CLI_BIN", "") or "").strip(),
+            mlx_whisper_bin=(e.get("MLX_WHISPER_BIN", "") or "").strip(),
+            mlx_whisper_model=(
+                e.get("MLX_WHISPER_MODEL", "mlx-community/whisper-large-v3-turbo")
+                or "mlx-community/whisper-large-v3-turbo"
+            ).strip(),
+            ffmpeg_bin=(e.get("FFMPEG_BIN", "ffmpeg") or "ffmpeg").strip(),
             l2_inline_auto_run=_parse_bool(e.get("L2_INLINE_AUTO_RUN"), False),
             l2_llm_api_key=(e.get("L2_LLM_API_KEY", "") or "").strip(),
             l2_llm_base_url=(e.get("L2_LLM_BASE_URL", "https://api.deepseek.com/v1") or "https://api.deepseek.com/v1").strip().rstrip("/"),
@@ -162,6 +171,17 @@ class AppConfig:
 
     def is_qushuiyin_url_ready(self) -> bool:
         return is_real_configured_endpoint_url(self.qushuiyin_api_url)
+
+    def is_tikhub_local_whisper_ready(self) -> bool:
+        """Opt-in local Apple Silicon mlx-whisper + TikHub direct URL extractor (requires explicit MLX_WHISPER_BIN)."""
+        if not self.tikhub_api_key or not self.mlx_whisper_bin:
+            return False
+        extra_path = os.pathsep.join(
+            [str(Path.home() / ".local" / "bin"), "/opt/homebrew/bin", "/usr/local/bin", os.environ.get("PATH", "")]
+        )
+        return bool(shutil.which(self.mlx_whisper_bin, path=extra_path)) and bool(
+            shutil.which(self.ffmpeg_bin, path=extra_path)
+        )
 
     def check_douyin_xhs_asr_readiness(self) -> tuple[bool, list[str]]:
         """[P1-09] Require non-placeholder QUSHUIYIN_API_URL + QUSHUIYIN_API_KEY + DASHSCOPE_API_KEY."""

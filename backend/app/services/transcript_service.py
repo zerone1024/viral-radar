@@ -11,6 +11,7 @@ from app.services.ingestion_service import enqueue_or_promote_manual_task_in_tx
 from app.transcripts.base import TranscriptExtractionError, TranscriptExtractionResult, is_image_only_content_type
 from app.transcripts.mock import MockTranscriptExtractor
 from app.transcripts.qushuiyin_paraformer import QushuiyinParaformerExtractor
+from app.transcripts.tikhub_local_whisper import TikHubLocalWhisperExtractor
 from app.transcripts.ytdlp_whisper import YtDlpWhisperExtractor
 
 
@@ -45,6 +46,16 @@ class TranscriptService:
             dashscope_api_key=self._config.dashscope_api_key,
             dashscope_base_url=self._config.dashscope_base_url,
             media_fetcher=self._media_fetcher,
+        )
+
+    def _get_tikhub_local_whisper_extractor(self) -> TikHubLocalWhisperExtractor:
+        return TikHubLocalWhisperExtractor(
+            tikhub_api_key=self._config.tikhub_api_key,
+            tikhub_base_url=self._config.tikhub_base_url,
+            media_fetcher=self._media_fetcher,
+            mlx_whisper_bin=self._config.mlx_whisper_bin,
+            mlx_whisper_model=self._config.mlx_whisper_model,
+            ffmpeg_bin=self._config.ffmpeg_bin,
         )
 
     def _get_youtube_extractor(self) -> YtDlpWhisperExtractor:
@@ -210,6 +221,7 @@ class TranscriptService:
                 )
 
             platform = str(wrow["platform"])
+            platform_work_id = str(wrow["platform_work_id"])
             work_url = str(wrow["work_url"])
             title = str(wrow["title"])
             is_demo = int(wrow["is_demo"])
@@ -219,6 +231,7 @@ class TranscriptService:
             queue_id=queue_id,
             work_id=work_id,
             platform=platform,
+            platform_work_id=platform_work_id,
             work_url=work_url,
             title=title,
             is_demo=is_demo,
@@ -231,6 +244,7 @@ class TranscriptService:
         queue_id: int,
         work_id: int,
         platform: str,
+        platform_work_id: str = "",
         work_url: str,
         title: str,
         is_demo: int,
@@ -253,6 +267,10 @@ class TranscriptService:
                         ready, missing = self._config.check_douyin_xhs_asr_readiness()
                         if ready:
                             extracted = self._get_douyin_xhs_extractor().extract(platform, work_url, title)
+                        elif self._config.is_tikhub_local_whisper_ready():
+                            extracted = self._get_tikhub_local_whisper_extractor().extract(
+                                platform, work_url, title, platform_work_id=platform_work_id
+                            )
                         elif is_demo == 1:
                             extracted = self._mock.extract(platform, work_url, title)
                         else:
@@ -268,7 +286,18 @@ class TranscriptService:
                         skipped_reason = f"missing_credentials:{reason}"
             else:  # live
                 if platform in ("douyin", "xhs"):
-                    extracted = self._get_douyin_xhs_extractor().extract(platform, work_url, title)
+                    if self._douyin_xhs is not None:
+                        extracted = self._douyin_xhs.extract(platform, work_url, title)
+                    else:
+                        ready, _missing = self._config.check_douyin_xhs_asr_readiness()
+                        if ready:
+                            extracted = self._get_douyin_xhs_extractor().extract(platform, work_url, title)
+                        elif self._config.is_tikhub_local_whisper_ready():
+                            extracted = self._get_tikhub_local_whisper_extractor().extract(
+                                platform, work_url, title, platform_work_id=platform_work_id
+                            )
+                        else:
+                            extracted = self._get_douyin_xhs_extractor().extract(platform, work_url, title)
                 elif platform == "youtube":
                     extracted = self._get_youtube_extractor().extract(platform, work_url, title)
                 else:

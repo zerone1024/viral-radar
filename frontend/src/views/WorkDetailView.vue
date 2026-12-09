@@ -177,16 +177,37 @@ async function handleSaveTranscript() {
   }
 }
 
+async function pollTranscriptResult(targetId: number) {
+  for (let i = 0; i < 60; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 2000))
+    if (workId.value !== targetId) return
+    await loadDetail(false)
+    const st = detail.value?.transcript?.status
+    if (st === 'completed') {
+      notify('逐字稿自动提取完成！')
+      return
+    }
+    if (st === 'failed' || st === 'skipped_unconfigured') {
+      const err = detail.value?.transcript?.error_message || st
+      notify(`逐字稿提取未完成（${err}）`)
+      return
+    }
+    if (st === 'not_applicable') {
+      notify('纯图文作品无需语音转文字')
+      return
+    }
+  }
+}
+
 async function handleExtractTranscript() {
   const targetId = loadedWorkId.value
   if (!targetId || targetId !== workId.value) return
   try {
     await apiClient.triggerTranscriptExtract(targetId, false)
     if (workId.value === targetId) {
-      notify('已触发后台逐字稿提取')
-      setTimeout(() => {
-        if (workId.value === targetId) loadDetail(true)
-      }, 800)
+      notify('已触发逐字稿提取，本机 Whisper 正在识别（首次需下载模型，约 10~40 秒）...')
+      await loadDetail(true)
+      pollTranscriptResult(targetId)
     }
   } catch (err: any) {
     if (workId.value === targetId) notify(`触发提取失败: ${err?.message}`)

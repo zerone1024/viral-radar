@@ -47,7 +47,10 @@ Viral Radar 用单机零重型中间件架构（**FastAPI + SQLite WAL 10 表 + 
   - 支持两种运行方式：**本机内置自动执行**（`L2_INLINE_AUTO_RUN=true`，网页点击几秒直出结果）或 **外部 Worker API 模式**（Bearer Token 鉴权 + 租约防重 + `scripts/l2_worker.py` + 每日 `05:15` 定时模板）。
 
 ### 4. 逐字稿提取 & 防破图封面代理
-- **逐字稿管线**：支持抖音/小红书（去水印直链 + 阿里云百炼 Paraformer-v2）、YouTube（`yt-dlp` + Whisper），纯图文直达 `not_applicable` 不阻塞 L2；支持前端手动粘贴保存（最高优先级，绝不被后台 ASR 覆盖）。
+- **逐字稿管线（支持云端 & Apple Silicon 零成本本机双方案）**：
+  - **零成本本机方案（macOS Apple Silicon 推荐）**：复用 TikHub 直接获取抖音/小红书无水印视频直链 + `ffmpeg` 抽音轨 + 本机 `mlx-whisper`（`uv tool install mlx-whisper`，免费、5 分钟中文视频约 20 秒出稿，无需另买去水印或云端 ASR API）；
+  - **云端方案**：支持去水印直链 + 阿里云百炼 Paraformer-v2、YouTube `yt-dlp` + Whisper；
+  - 纯图文直达 `not_applicable` 不阻塞 L2；支持前端手动粘贴保存（最高优先级，绝不被后台 ASR 覆盖）。
 - **封面图 WebP 服务端代理（`SafeMediaFetcher`）**：自动下载并转码抖音 `HEIC` / JPEG / PNG 为本地 WebP 缓存，内置每跳独立公网 IP 绑定防 SSRF（支持 `ALLOW_FAKE_IP_PROXY=true` 兼容 macOS Clash/Surge TUN 模式）。
 
 ### 5. 克制型前端观测站（Vue 3 + Tailwind CSS v4 · 8 页面）
