@@ -19,6 +19,23 @@ def _strip_json_fences(text: str) -> str:
     return m.group(1).strip() if m else raw
 
 
+def _extract_json_object(text: str) -> dict[str, Any]:
+    cleaned = _strip_json_fences(text)
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end > start:
+        parsed = json.loads(cleaned[start : end + 1])
+        if isinstance(parsed, dict):
+            return parsed
+    raise ValueError("no_json_object_found")
+
+
 def _as_str_list(val: Any, fallback: list[str]) -> list[str]:
     if isinstance(val, list):
         cleaned = [str(x).strip() for x in val if str(x).strip()]
@@ -92,6 +109,7 @@ def run_l2_openai_analysis(
     user_content = f"<EVIDENCE>\n{json.dumps(evidence, ensure_ascii=False)}\n</EVIDENCE>"
 
     endpoint = f"{base_url.rstrip('/')}/chat/completions"
+    is_reasoning_model = model.startswith("deepseek-reasoner") or model.endswith("-pro")
     body: dict[str, Any] = {
         "model": model,
         "messages": [
@@ -99,12 +117,14 @@ def run_l2_openai_analysis(
             {"role": "user", "content": user_content},
         ],
         "response_format": {"type": "json_object"},
-        "max_tokens": 1800,
+        "max_tokens": 8192 if is_reasoning_model else 4096,
     }
-    if not model.startswith("deepseek-reasoner"):
+    if not is_reasoning_model:
         body["temperature"] = 0.2
+    if model == "deepseek-flash":
+        body["thinking"] = {"type": "disabled"}
 
-    with httpx.Client(transport=transport, timeout=timeout_sec) as client:
+    with httpx.Client(transport=transport, timeout=150.0 if is_reasoning_model else timeout_sec) as client:
         resp = client.post(
             endpoint,
             headers={
@@ -124,11 +144,9 @@ def run_l2_openai_analysis(
     msg = choices[0].get("message") or {}
     raw_content = str(msg.get("content") or "")
     try:
-        parsed = json.loads(_strip_json_fences(raw_content))
+        parsed = _extract_json_object(raw_content)
     except Exception as exc:
         raise L2UpstreamError(f"l2_invalid_json:{type(exc).__name__}") from exc
-    if not isinstance(parsed, dict):
-        raise L2UpstreamError("l2_json_not_object")
 
     l1_life = (task.get("l1_analysis") or {}).get("life")
     life = parsed.get("life")
