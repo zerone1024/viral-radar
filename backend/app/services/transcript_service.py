@@ -55,6 +55,11 @@ class TranscriptService:
             media_fetcher=self._media_fetcher,
             mlx_whisper_bin=self._config.mlx_whisper_bin,
             mlx_whisper_model=self._config.mlx_whisper_model,
+            whisper_cli_bin=self._config.whisper_cli_bin,
+            whisper_cli_model=self._config.whisper_cli_model,
+            whisper_api_key=self._config.whisper_api_key,
+            whisper_base_url=self._config.whisper_base_url,
+            whisper_model=self._config.whisper_model,
             ffmpeg_bin=self._config.ffmpeg_bin,
         )
 

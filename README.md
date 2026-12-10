@@ -47,11 +47,14 @@ Viral Radar 用单机零重型中间件架构（**FastAPI + SQLite WAL 10 表 + 
   - 支持两种运行方式：**本机内置自动执行**（`L2_INLINE_AUTO_RUN=true`，网页点击几秒直出结果）或 **外部 Worker API 模式**（Bearer Token 鉴权 + 租约防重 + `scripts/l2_worker.py` + 每日 `05:15` 定时模板）。
 
 ### 4. 逐字稿提取 & 防破图封面代理
-- **逐字稿管线（支持云端 & Apple Silicon 零成本本机双方案）**：
-  - **零成本本机方案（macOS Apple Silicon 推荐）**：复用 TikHub 直接获取抖音/小红书无水印视频直链 + `ffmpeg` 抽音轨 + 本机 `mlx-whisper`（`uv tool install mlx-whisper`，免费、5 分钟中文视频约 20 秒出稿，无需另买去水印或云端 ASR API）；
-  - **云端方案**：支持去水印直链 + 阿里云百炼 Paraformer-v2、YouTube `yt-dlp` + Whisper；
+- **跨平台逐字稿管线（Windows / macOS / Linux / Docker 全面支持）**：
+  - **TikHub 无水印直链 + Whisper 三后端自动路由**：复用 `TIKHUB_API_KEY` 直接获取抖音/小红书无水印视频流，按平台自由搭配：
+    1. **macOS Apple Silicon 本机免费**：`MLX_WHISPER_BIN=mlx_whisper` + `ffmpeg`（5 分钟中文视频约 20 秒出稿）；
+    2. **Windows / Linux / Intel Mac 本机免费**：`WHISPER_CLI_BIN=whisper`（`openai-whisper`，支持 NVIDIA CUDA / CPU）+ `ffmpeg`；
+    3. **全平台 / Docker 零显卡云端 API**：`WHISPER_API_KEY` 直连 OpenAI / Groq / 硅基流动等兼容 `/audio/transcriptions` 接口（免装 `ffmpeg` 亦可工作）；
+  - **传统云端方案**：支持去水印直链 + 阿里云百炼 Paraformer-v2、YouTube `yt-dlp` + Whisper；
   - 纯图文直达 `not_applicable` 不阻塞 L2；支持前端手动粘贴保存（最高优先级，绝不被后台 ASR 覆盖）。
-- **封面图 WebP 服务端代理（`SafeMediaFetcher`）**：自动下载并转码抖音 `HEIC` / JPEG / PNG 为本地 WebP 缓存，内置每跳独立公网 IP 绑定防 SSRF（支持 `ALLOW_FAKE_IP_PROXY=true` 兼容 macOS Clash/Surge TUN 模式）。
+- **封面图 WebP 服务端代理（`SafeMediaFetcher`）**：自动下载并转码抖音 `HEIC` / JPEG / PNG 为本地 WebP 缓存，内置每跳独立公网 IP 绑定防 SSRF（支持 `ALLOW_FAKE_IP_PROXY=true` 兼容 Clash/Surge TUN 模式）。
 
 ### 5. 克制型前端观测站（Vue 3 + Tailwind CSS v4 · 8 页面）
 左侧深色导航 + 右侧浅灰白工作区，**仅爆款分级着饱和色**（`T3 红` / `T2 橙` / `T1 琥珀`，其余全退中性灰）：
@@ -91,19 +94,27 @@ flowchart LR
 
 ---
 
-## 快速安装与本地启动（5 分钟跑通）
+## 快速安装与本地启动（macOS / Windows / Linux 通用）
 
 ### 环境要求
-- **Python 3.12+** 与 [`uv`](https://docs.astral.sh/uv/)（用于后端虚拟环境管理）
+- **操作系统**：**Windows 10/11**、**macOS（Apple Silicon / Intel）**、**Linux** 均可运行
+- **Python 3.12+** 与 [`uv`](https://docs.astral.sh/uv/)（用于后端虚拟环境管理；Windows 可用 `winget install astral-sh.uv` 或 `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`）
 - **Node.js 20+** 与 `npm`（用于前端构建/开发）
-- **SQLite 3**（macOS / Linux 通常已自带）
 
 ### 第 1 步：克隆仓库并准备配置文件
 
+**macOS / Linux**：
 ```bash
 git clone https://github.com/zerone1024/viral-radar.git
 cd viral-radar
 cp .env.example .env
+```
+
+**Windows（PowerShell）**：
+```powershell
+git clone https://github.com/zerone1024/viral-radar.git
+cd viral-radar
+Copy-Item .env.example .env
 ```
 
 按需编辑 `.env`（**全部留空也能启动，先体验演示数据**）：
@@ -114,7 +125,7 @@ DATA_DIR=./data
 APP_HOST=127.0.0.1
 APP_PORT=8000
 
-# macOS 若开启了 Clash/Surge 等 TUN Fake-IP 代理（198.18.0.0/15），设为 true 以便正常下载封面
+# 本机若开启了 Clash/Surge 等 TUN Fake-IP 代理（198.18.0.0/15），设为 true 以便正常下载封面
 ALLOW_FAKE_IP_PROXY=false
 
 # 机器端 Bearer Token（用于 OpenCLI 同步与外部 L2 Worker）
@@ -137,15 +148,16 @@ L2_LLM_BASE_URL=https://api.deepseek.com/v1
 L2_LLM_MODEL=deepseek-flash
 ```
 
-### 第 2 步：安装并启动后端
+### 第 2 步：安装并启动后端（三平台统一命令）
+
+`uvicorn --env-file .env` 在 **Windows PowerShell / macOS / Linux** 下行为完全一致，无需手写环境变量导出脚本：
 
 ```bash
 # 安装后端依赖
 uv sync --project backend --python 3.12 --dev
 
-# 加载 .env 并启动后端（默认监听 127.0.0.1:8000）
-set -a && source .env && set +a
-uv run --project backend --python 3.12 uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000
+# 自动加载 .env 并启动后端（默认监听 127.0.0.1:8000）
+uv run --project backend --python 3.12 uvicorn app.main:app --app-dir backend --env-file .env --host 127.0.0.1 --port 8000
 ```
 
 ### 第 3 步：安装并启动前端
@@ -161,6 +173,17 @@ npm run dev
 打开浏览器访问 **`http://127.0.0.1:5173`**：
 - **还没配外部 Key**：点击仪表盘「**一键加载演示数据**」，即可浏览全部 8 个页面；
 - **已配 TikHub + DeepSeek Key**：前往「**创作者**」页点击「添加创作者」（抖音直接填抖音号、`sec_uid` 或手机分享链接），点击右侧 `↻` 立即扫描，即可看到真实作品、真实 WebP 封面、三信号爆款分级、DeepSeek L1/L2 拆解与自动沉淀的 SOP！
+
+### 第 4 步（可选）：跨平台逐字稿（ASR）配置对照
+
+如果希望系统自动提取视频逐字稿，只需按你的操作系统在 `.env` 中任选一种方案（不配也可在作品详情页手动粘贴）：
+
+| 运行平台 | 推荐方案 | 安装依赖 | `.env` 关键配置（搭配 `TIKHUB_API_KEY`） |
+|---|---|---|---|
+| **macOS（M1~M4）** | 本机免费 `mlx-whisper` | `brew install ffmpeg`<br>`uv tool install mlx-whisper` | `MLX_WHISPER_BIN=mlx_whisper`<br>`FFMPEG_BIN=ffmpeg` |
+| **Windows / Linux / Intel Mac** | 本机免费 `openai-whisper` CLI（支持 CUDA / CPU） | Windows：`winget install Gyan.FFmpeg`<br>`uv tool install openai-whisper` | `WHISPER_CLI_BIN=whisper`<br>`WHISPER_CLI_MODEL=turbo`<br>`FFMPEG_BIN=ffmpeg` |
+| **全平台 / Docker（零显卡）** | 云端 Whisper 兼容 API（OpenAI / Groq / 硅基流动） | 无需装本地模型（免 `ffmpeg` 亦可直传 MP4） | `WHISPER_API_KEY=sk-...`<br>`WHISPER_BASE_URL=https://api.openai.com/v1`<br>`WHISPER_MODEL=whisper-1` |
+| **全平台（传统云端）** | 去水印解析 + 阿里云百炼 Paraformer-v2 | 无需装本地工具 | `QUSHUIYIN_API_URL=...`<br>`QUSHUIYIN_API_KEY=...`<br>`DASHSCOPE_API_KEY=...` |
 
 ---
 
@@ -206,6 +229,8 @@ python3 scripts/l2_worker.py \
 
 ### C. Docker Compose 生产部署（三容器 + 14 天热备）
 
+> **Windows 用户提示**：安装 [Docker Desktop（开启 WSL2 后端）](https://www.docker.com/products/docker-desktop/) 后，在 PowerShell 或 WSL2 中运行下列命令即可一键拉起三容器（无需在 Windows 本机装 Python / Node.js）；容器内推荐搭配 `WHISPER_API_KEY` 或阿里云百炼 Paraformer 提取逐字稿。
+
 先生成 Caddy Basic Auth 密码哈希并在 `.env` 中用**单引号**包裹（防止 `$` 被 Compose 变量插值）：
 
 ```bash
@@ -236,7 +261,7 @@ docker run --rm caddy:2.9-alpine caddy hash-password --plaintext '你的强密�
 ## 自动化测试
 
 ```bash
-# 后端全量测试（51 项：评分引擎、证据冻结、L1 预扣账本、L2 租约、SSRF 媒体网关、密钥脱敏、OpenCLI 同步等）
+# 后端全量测试（评分引擎、证据冻结、L1 预扣账本、L2 租约、SSRF 媒体网关、跨平台 Whisper ASR、密钥脱敏、OpenCLI 同步等）
 uv run --project backend --python 3.12 pytest backend/tests -v
 
 # 10,000 作品性能与内存基线测试

@@ -82,8 +82,18 @@ def _build_subprocess_env() -> dict[str, str]:
     return env
 
 
+def _is_mlx_whisper_binary(exe_path: str) -> bool:
+    name = Path(exe_path).name.lower()
+    return "mlx_whisper" in name or "mlx-whisper" in name
+
+
 class TikHubLocalWhisperExtractor:
-    """Douyin / XHS transcript extractor using TikHub no-watermark direct URL + ffmpeg + local mlx_whisper.
+    """Cross-platform Douyin / XHS transcript extractor using TikHub no-watermark direct URL + ffmpeg
+    paired with any available Whisper backend:
+      1. Apple Silicon `mlx_whisper` CLI (macOS M-series)
+      2. Generic cross-platform `whisper` CLI (Windows / Linux / macOS, e.g. `openai-whisper`)
+      3. OpenAI / Groq / SiliconFlow compatible Whisper HTTP API (zero local GPU required, works in Docker)
+
     Strictly preserves platform URL whitelist, SafeMediaFetcher SSRF & size caps, and `shell=False` subprocess calls.
     """
 
@@ -93,8 +103,13 @@ class TikHubLocalWhisperExtractor:
         tikhub_api_key: str,
         tikhub_base_url: str = "https://api.tikhub.io",
         media_fetcher: SafeMediaFetcher | None = None,
-        mlx_whisper_bin: str = "mlx_whisper",
+        mlx_whisper_bin: str = "",
         mlx_whisper_model: str = "mlx-community/whisper-large-v3-turbo",
+        whisper_cli_bin: str = "",
+        whisper_cli_model: str = "turbo",
+        whisper_api_key: str = "",
+        whisper_base_url: str = "https://api.openai.com/v1",
+        whisper_model: str = "whisper-1",
         ffmpeg_bin: str = "ffmpeg",
         timeout_sec: float = 360.0,
         transport: httpx.BaseTransport | None = None,
@@ -104,6 +119,11 @@ class TikHubLocalWhisperExtractor:
         self._media_fetcher = media_fetcher or SafeMediaFetcher()
         self._mlx_whisper_bin = (mlx_whisper_bin or "").strip()
         self._mlx_whisper_model = (mlx_whisper_model or "mlx-community/whisper-large-v3-turbo").strip()
+        self._whisper_cli_bin = (whisper_cli_bin or "").strip()
+        self._whisper_cli_model = (whisper_cli_model or "turbo").strip()
+        self._whisper_api_key = (whisper_api_key or "").strip()
+        self._whisper_base_url = (whisper_base_url or "https://api.openai.com/v1").rstrip("/")
+        self._whisper_model = (whisper_model or "whisper-1").strip()
         self._ffmpeg_bin = (ffmpeg_bin or "ffmpeg").strip()
         self._timeout_sec = timeout_sec
         self._transport = transport
@@ -148,6 +168,112 @@ class TikHubLocalWhisperExtractor:
 
             raise TranscriptExtractionError(f"unsupported_platform:{platform}")
 
+    def _transcribe_via_mlx_cli(self, whisper_exe: str, wav_audio: Path, tmp_path: Path, lang: str, env: dict[str, str]) -> str:
+        cmd = [
+            whisper_exe,
+            str(wav_audio),
+            "--model",
+            self._mlx_whisper_model,
+            "--output-dir",
+            str(tmp_path),
+            "--output-name",
+            "transcript",
+            "--output-format",
+            "txt",
+            "--language",
+            lang,
+            "--verbose",
+            "False",
+        ]
+        ws_res = subprocess.run(
+            cmd,
+            shell=False,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=int(self._timeout_sec),
+        )
+        if ws_res.returncode != 0:
+            raise TranscriptExtractionError(f"mlx_whisper_failed:{(ws_res.stderr or ws_res.stdout or '')[-300:]}")
+        out_txt = tmp_path / "transcript.txt"
+        if not out_txt.is_file():
+            raise TranscriptExtractionError("mlx_whisper_missing_output_txt")
+        return out_txt.read_text(encoding="utf-8", errors="replace").strip()
+
+    def _transcribe_via_generic_cli(self, whisper_exe: str, wav_audio: Path, tmp_path: Path, lang: str, env: dict[str, str]) -> str:
+        """Cross-platform `openai-whisper` CLI (Windows / Linux / Intel macOS)."""
+        cmd = [
+            whisper_exe,
+            str(wav_audio),
+            "--model",
+            self._whisper_cli_model,
+            "--output_dir",
+            str(tmp_path),
+            "--output_format",
+            "txt",
+            "--language",
+            lang,
+            "--verbose",
+            "False",
+        ]
+        ws_res = subprocess.run(
+            cmd,
+            shell=False,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=int(self._timeout_sec),
+        )
+        if ws_res.returncode != 0:
+            raise TranscriptExtractionError(f"whisper_cli_failed:{(ws_res.stderr or ws_res.stdout or '')[-300:]}")
+        candidates = [tmp_path / f"{wav_audio.stem}.txt", tmp_path / "transcript.txt"] + sorted(tmp_path.glob("*.txt"))
+        for cand in candidates:
+            if cand.is_file():
+                text = cand.read_text(encoding="utf-8", errors="replace").strip()
+                if text:
+                    return text
+        raise TranscriptExtractionError("whisper_cli_missing_output_txt")
+
+    def _transcribe_via_api(self, audio_path: Path, lang: str) -> str:
+        """OpenAI / Groq / SiliconFlow compatible `/audio/transcriptions` endpoint (cross-platform & Docker-ready)."""
+        if not self._whisper_api_key:
+            raise TranscriptExtractionError("whisper_api_key_unconfigured")
+        endpoint = f"{self._whisper_base_url}/audio/transcriptions"
+        mime = "audio/wav" if audio_path.suffix.lower() == ".wav" else "video/mp4"
+        with httpx.Client(transport=self._transport, timeout=180.0) as client:
+            with audio_path.open("rb") as fh:
+                resp = client.post(
+                    endpoint,
+                    headers={"Authorization": f"Bearer {self._whisper_api_key}"},
+                    data={"model": self._whisper_model, "language": lang},
+                    files={"file": (audio_path.name, fh, mime)},
+                )
+        if resp.status_code != 200:
+            raise TranscriptExtractionError(f"whisper_api_http_{resp.status_code}")
+        ct = (resp.headers.get("content-type") or "").lower()
+        if "json" in ct:
+            data = resp.json()
+            text = str(data.get("text") or "").strip() if isinstance(data, dict) else ""
+        else:
+            text = resp.text.strip()
+        if not text:
+            raise TranscriptExtractionError("whisper_api_empty_transcript")
+        return text
+
+    def _select_backend(self, env: dict[str, str]) -> tuple[str, str]:
+        path_env = env.get("PATH")
+        if self._mlx_whisper_bin:
+            mlx_exe = shutil.which(self._mlx_whisper_bin, path=path_env)
+            if mlx_exe:
+                return "mlx_cli", mlx_exe
+        if self._whisper_cli_bin:
+            cli_exe = shutil.which(self._whisper_cli_bin, path=path_env)
+            if cli_exe:
+                return ("mlx_cli" if _is_mlx_whisper_binary(cli_exe) else "generic_cli"), cli_exe
+        if self._whisper_api_key:
+            return "whisper_api", ""
+        raise TranscriptExtractionError("whisper_backend_unconfigured")
+
     def extract(
         self,
         platform: str,
@@ -157,11 +283,9 @@ class TikHubLocalWhisperExtractor:
     ) -> TranscriptExtractionResult:
         clean_url = validate_platform_work_url(platform, work_url)
         env = _build_subprocess_env()
-        whisper_exe = shutil.which(self._mlx_whisper_bin, path=env.get("PATH"))
-        if not whisper_exe:
-            raise TranscriptExtractionError("mlx_whisper_not_found")
+        backend_kind, whisper_exe = self._select_backend(env)
         ffmpeg_exe = shutil.which(self._ffmpeg_bin, path=env.get("PATH"))
-        if not ffmpeg_exe:
+        if backend_kind in ("mlx_cli", "generic_cli") and not ffmpeg_exe:
             raise TranscriptExtractionError("ffmpeg_not_found")
 
         media_urls, duration_sec = self._resolve_media_urls(platform, platform_work_id, clean_url)
@@ -188,70 +312,49 @@ class TikHubLocalWhisperExtractor:
         if not media_bytes:
             raise TranscriptExtractionError(f"media_download_failed:{type(last_err).__name__ if last_err else 'empty'}")
 
-        with tempfile.TemporaryDirectory(prefix="viral_radar_mlx_") as tmp_dir:
+        lang = "zh" if platform in ("douyin", "xhs") else "en"
+        with tempfile.TemporaryDirectory(prefix="viral_radar_whisper_") as tmp_dir:
             tmp_path = Path(tmp_dir)
             raw_media = tmp_path / "input.mp4"
-            wav_audio = tmp_path / "audio.wav"
             raw_media.write_bytes(media_bytes)
 
-            ff_res = subprocess.run(
-                [
-                    ffmpeg_exe,
-                    "-y",
-                    "-i",
-                    str(raw_media),
-                    "-vn",
-                    "-ac",
-                    "1",
-                    "-ar",
-                    "16000",
-                    "-f",
-                    "wav",
-                    str(wav_audio),
-                ],
-                shell=False,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=90,
-            )
-            if ff_res.returncode != 0 or not wav_audio.is_file() or wav_audio.stat().st_size == 0:
-                raise TranscriptExtractionError(f"ffmpeg_extract_audio_failed:{(ff_res.stderr or '')[-240:]}")
+            audio_input = raw_media
+            if ffmpeg_exe:
+                wav_audio = tmp_path / "audio.wav"
+                ff_res = subprocess.run(
+                    [
+                        ffmpeg_exe,
+                        "-y",
+                        "-i",
+                        str(raw_media),
+                        "-vn",
+                        "-ac",
+                        "1",
+                        "-ar",
+                        "16000",
+                        "-f",
+                        "wav",
+                        str(wav_audio),
+                    ],
+                    shell=False,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=90,
+                )
+                if ff_res.returncode != 0 or not wav_audio.is_file() or wav_audio.stat().st_size == 0:
+                    raise TranscriptExtractionError(f"ffmpeg_extract_audio_failed:{(ff_res.stderr or '')[-240:]}")
+                audio_input = wav_audio
 
-            lang = "zh" if platform in ("douyin", "xhs") else "en"
-            cmd = [
-                whisper_exe,
-                str(wav_audio),
-                "--model",
-                self._mlx_whisper_model,
-                "--output-dir",
-                str(tmp_path),
-                "--output-name",
-                "transcript",
-                "--output-format",
-                "txt",
-                "--language",
-                lang,
-                "--verbose",
-                "False",
-            ]
-            ws_res = subprocess.run(
-                cmd,
-                shell=False,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=int(self._timeout_sec),
-            )
-            if ws_res.returncode != 0:
-                raise TranscriptExtractionError(f"mlx_whisper_failed:{(ws_res.stderr or ws_res.stdout or '')[-300:]}")
+            if backend_kind == "mlx_cli":
+                content = self._transcribe_via_mlx_cli(whisper_exe, audio_input, tmp_path, lang, env)
+            elif backend_kind == "generic_cli":
+                content = self._transcribe_via_generic_cli(whisper_exe, audio_input, tmp_path, lang, env)
+            else:
+                content = self._transcribe_via_api(audio_input, lang)
 
-            out_txt = tmp_path / "transcript.txt"
-            if not out_txt.is_file():
-                raise TranscriptExtractionError("mlx_whisper_missing_output_txt")
-            content = out_txt.read_text(encoding="utf-8", errors="replace").strip()
             if not content:
-                raise TranscriptExtractionError("mlx_whisper_empty_transcript")
+                raise TranscriptExtractionError("whisper_empty_transcript")
 
             return TranscriptExtractionResult(
                 content=content,
