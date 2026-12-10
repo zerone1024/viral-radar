@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onMounted, onUnmounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
-import { Plus, RefreshCw, Trash2, Upload } from 'lucide-vue-next'
+import { Loader2, Plus, RefreshCw, Trash2, Upload } from 'lucide-vue-next'
 import { apiClient } from '../api/client'
 import type { CreatorItem } from '../api/types'
 import ConfirmDangerModal from '../components/ConfirmDangerModal.vue'
@@ -48,6 +48,12 @@ const deletePreview = ref<{
   protected_works_to_preserve: number
 } | null>(null)
 const deleting = ref(false)
+const creatingCreator = ref(false)
+const importingCreators = ref(false)
+const scanningCreatorId = ref<number | null>(null)
+const togglingCreatorId = ref<number | null>(null)
+const previewDeletingId = ref<number | null>(null)
+let disposed = false
 
 function showMsg(msg: string, durationMs = 4500) {
   toast.value = msg
@@ -74,7 +80,8 @@ async function loadCreators() {
 }
 
 async function handleCreateCreator() {
-  if (!newCreator.value.platform_id.trim()) return
+  if (!newCreator.value.platform_id.trim() || creatingCreator.value) return
+  creatingCreator.value = true
   try {
     await apiClient.createCreator({
       platform: newCreator.value.platform,
@@ -89,10 +96,14 @@ async function handleCreateCreator() {
     await loadCreators()
   } catch (err: any) {
     showMsg(err?.status === 409 ? '同一数据域内已存在该平台创作者 ID' : `添加失败: ${err?.message}`)
+  } finally {
+    creatingCreator.value = false
   }
 }
 
 async function handleBatchImport() {
+  if (importingCreators.value) return
+  importingCreators.value = true
   try {
     const parsed = JSON.parse(importJsonText.value)
     const arr = Array.isArray(parsed) ? parsed : parsed.items
@@ -106,43 +117,70 @@ async function handleBatchImport() {
     await loadCreators()
   } catch (err: any) {
     showMsg(`JSON 导入失败: ${err?.message}`)
+  } finally {
+    importingCreators.value = false
   }
 }
 
 async function handleToggleActive(c: CreatorItem) {
-  await apiClient.updateCreator(c.id, { is_active: !c.is_active })
-  await loadCreators()
+  if (togglingCreatorId.value === c.id) return
+  togglingCreatorId.value = c.id
+  try {
+    await apiClient.updateCreator(c.id, { is_active: !c.is_active })
+    showMsg(`已${!c.is_active ? '启用' : '停用'}对「${c.name || c.platform_id}」的监控`, 2500)
+    await loadCreators()
+  } catch (err: any) {
+    showMsg(`切换状态失败: ${err?.message}`)
+  } finally {
+    if (togglingCreatorId.value === c.id) togglingCreatorId.value = null
+  }
 }
 
 async function handleScanCreator(c: CreatorItem) {
+  if (scanningCreatorId.value === c.id) return
+  scanningCreatorId.value = c.id
   try {
     const trig = await apiClient.triggerScan(`creator:${c.id}`)
-    showMsg(`正在扫描「${c.name}」...`, 15000)
+    showMsg(`正在扫描「${c.name || c.platform_id}」，通常需要 5~15 秒...`, 15000)
     const scanId = trig.scan_id
-    for (let i = 0; i < 30; i += 1) {
+    for (let i = 0; i < 45; i += 1) {
+      if (disposed) return
       await new Promise((resolve) => setTimeout(resolve, 1000))
+      if (disposed) return
       const scans = await apiClient.listScans(15)
       const hit = scans.items.find((s) => Number(s.id) === Number(scanId))
       if (!hit || hit.status === 'pending' || hit.status === 'running') continue
       await loadCreators()
       if (hit.status === 'completed') {
-        showMsg(`「${c.name}」扫描完成：同步 ${hit.works_upserted ?? 0} 条作品，检出 ${hit.booms_found ?? 0} 条爆款`, 6000)
+        showMsg(`「${c.name || c.platform_id}」扫描完成：同步 ${hit.works_upserted ?? 0} 条作品，检出 ${hit.booms_found ?? 0} 条爆款`, 6000)
       } else {
         const errs = Array.isArray(hit.error_details) ? hit.error_details : []
         const firstErr = errs[0]?.error || hit.status
-        showMsg(`「${c.name}」扫描失败：${firstErr}`, 10000)
+        showMsg(`「${c.name || c.platform_id}」扫描失败：${firstErr}`, 10000)
       }
       return
     }
-    await loadCreators()
-    showMsg(`「${c.name}」扫描仍在后台进行，请稍后刷新查看`, 5000)
+    if (!disposed) {
+      await loadCreators()
+      showMsg(`「${c.name || c.platform_id}」扫描仍在后台进行，请稍后刷新查看`, 5000)
+    }
   } catch (err: any) {
-    showMsg(`触发扫描失败: ${err?.message}`, 8000)
+    if (!disposed) showMsg(`触发扫描失败: ${err?.message}`, 8000)
+  } finally {
+    if (scanningCreatorId.value === c.id) scanningCreatorId.value = null
   }
 }
 
 async function openDeletePreview(c: CreatorItem) {
-  deletePreview.value = await apiClient.getCreatorDeletePreview(c.id)
+  if (previewDeletingId.value === c.id) return
+  previewDeletingId.value = c.id
+  try {
+    deletePreview.value = await apiClient.getCreatorDeletePreview(c.id)
+  } catch (err: any) {
+    showMsg(`获取删除预览失败: ${err?.message}`)
+  } finally {
+    if (previewDeletingId.value === c.id) previewDeletingId.value = null
+  }
 }
 
 async function confirmDeleteCreator() {
@@ -161,6 +199,9 @@ async function confirmDeleteCreator() {
 }
 
 onMounted(loadCreators)
+onUnmounted(() => {
+  disposed = true
+})
 </script>
 
 <template>
@@ -189,7 +230,12 @@ onMounted(loadCreators)
       </div>
     </div>
 
-    <div v-if="toast" class="px-4 py-2.5 rounded-xl bg-zinc-900 text-white text-xs">{{ toast }}</div>
+    <div
+      v-if="toast"
+      class="fixed bottom-5 right-5 z-50 max-w-md px-4 py-2.5 rounded-xl bg-zinc-900 text-white text-xs shadow-lg border border-zinc-700/60"
+    >
+      {{ toast }}
+    </div>
 
     <!-- Filters -->
     <div class="bg-white rounded-2xl border border-zinc-200/80 p-4 flex items-center gap-3 flex-wrap">
@@ -219,10 +265,12 @@ onMounted(loadCreators)
 
       <button
         type="button"
-        class="px-3.5 py-1.5 rounded-lg bg-zinc-900 text-white text-xs"
+        class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-zinc-900 text-white text-xs disabled:opacity-50"
+        :disabled="loading"
         @click="loadCreators"
       >
-        查询
+        <Loader2 v-if="loading" class="w-3.5 h-3.5 animate-spin" />
+        <span>{{ loading ? '查询中...' : '查询' }}</span>
       </button>
     </div>
 
@@ -275,34 +323,45 @@ onMounted(loadCreators)
             <td class="py-3.5 px-4">
               <button
                 type="button"
-                class="px-2.5 py-0.5 rounded-full text-xs border transition-colors"
+                class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs border transition-colors disabled:opacity-50"
                 :class="
                   c.is_active
                     ? 'bg-zinc-900 text-white border-zinc-900'
                     : 'bg-zinc-100 text-zinc-500 border-zinc-200'
                 "
+                :disabled="togglingCreatorId === c.id"
                 @click="handleToggleActive(c)"
               >
-                {{ c.is_active ? '监控中' : '已停用' }}
+                <Loader2 v-if="togglingCreatorId === c.id" class="w-3 h-3 animate-spin" />
+                <span>{{ togglingCreatorId === c.id ? '切换中' : c.is_active ? '监控中' : '已停用' }}</span>
               </button>
             </td>
             <td class="py-3.5 px-4 text-right">
               <div class="inline-flex items-center gap-2">
                 <button
                   type="button"
-                  class="p-1.5 rounded-lg text-zinc-500 hover:text-zinc-900 hover:bg-zinc-100"
+                  class="inline-flex items-center gap-1 p-1.5 rounded-lg text-xs transition-colors disabled:opacity-60"
+                  :class="
+                    scanningCreatorId === c.id
+                      ? 'px-2.5 bg-zinc-900 text-white'
+                      : 'text-zinc-500 hover:text-zinc-900 hover:bg-zinc-100'
+                  "
                   title="立即扫描该账号"
+                  :disabled="scanningCreatorId === c.id"
                   @click="handleScanCreator(c)"
                 >
-                  <RefreshCw class="w-3.5 h-3.5" />
+                  <RefreshCw class="w-3.5 h-3.5" :class="scanningCreatorId === c.id ? 'animate-spin' : ''" />
+                  <span v-if="scanningCreatorId === c.id">扫描中</span>
                 </button>
                 <button
                   type="button"
-                  class="p-1.5 rounded-lg text-zinc-500 hover:text-zinc-900 hover:bg-zinc-100"
+                  class="p-1.5 rounded-lg text-zinc-500 hover:text-zinc-900 hover:bg-zinc-100 disabled:opacity-50"
                   title="安全删除创作者"
+                  :disabled="previewDeletingId === c.id"
                   @click="openDeletePreview(c)"
                 >
-                  <Trash2 class="w-3.5 h-3.5" />
+                  <Loader2 v-if="previewDeletingId === c.id" class="w-3.5 h-3.5 animate-spin" />
+                  <Trash2 v-else class="w-3.5 h-3.5" />
                 </button>
               </div>
             </td>
@@ -365,10 +424,12 @@ onMounted(loadCreators)
           </button>
           <button
             type="button"
-            class="px-3.5 py-1.5 rounded-lg bg-zinc-900 text-white text-xs"
+            class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-zinc-900 text-white text-xs disabled:opacity-50"
+            :disabled="creatingCreator"
             @click="handleCreateCreator"
           >
-            确认添加
+            <Loader2 v-if="creatingCreator" class="w-3.5 h-3.5 animate-spin" />
+            <span>{{ creatingCreator ? '添加中...' : '确认添加' }}</span>
           </button>
         </div>
       </div>
@@ -397,10 +458,12 @@ onMounted(loadCreators)
           </button>
           <button
             type="button"
-            class="px-3.5 py-1.5 rounded-lg bg-zinc-900 text-white text-xs"
+            class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-zinc-900 text-white text-xs disabled:opacity-50"
+            :disabled="importingCreators"
             @click="handleBatchImport"
           >
-            执行导入
+            <Loader2 v-if="importingCreators" class="w-3.5 h-3.5 animate-spin" />
+            <span>{{ importingCreators ? '导入中...' : '执行导入' }}</span>
           </button>
         </div>
       </div>

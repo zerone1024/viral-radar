@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import { Loader2 } from 'lucide-vue-next'
 import { apiClient } from '../api/client'
 import type { SettingsViewResponse } from '../api/types'
 import ConfirmDangerModal from '../components/ConfirmDangerModal.vue'
@@ -18,6 +19,7 @@ const clearPreview = ref<{
 } | null>(null)
 const clearingDemo = ref(false)
 const loadingDemo = ref(false)
+const loadingClearPreview = ref(false)
 
 function notify(msg: string) {
   toast.value = msg
@@ -99,7 +101,15 @@ async function handleLoadDemo() {
 }
 
 async function openClearDemoModal() {
-  clearPreview.value = await apiClient.getClearDemoPreview()
+  if (loadingClearPreview.value) return
+  loadingClearPreview.value = true
+  try {
+    clearPreview.value = await apiClient.getClearDemoPreview()
+  } catch (err: any) {
+    notify(`读取演示数据统计失败: ${err?.message}`)
+  } finally {
+    loadingClearPreview.value = false
+  }
 }
 
 async function confirmClearDemo() {
@@ -148,15 +158,21 @@ onMounted(loadSettings)
 
       <button
         type="button"
-        class="px-4 py-2 rounded-lg bg-zinc-900 text-white text-xs font-medium hover:bg-zinc-800 disabled:opacity-50"
+        class="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-zinc-900 text-white text-xs font-medium hover:bg-zinc-800 disabled:opacity-50"
         :disabled="saving || !view"
         @click="handleSaveSettings"
       >
-        {{ saving ? '保存中...' : '保存全部设置' }}
+        <Loader2 v-if="saving" class="w-3.5 h-3.5 animate-spin" />
+        <span>{{ saving ? '保存中...' : '保存全部设置' }}</span>
       </button>
     </div>
 
-    <div v-if="toast" class="px-4 py-2.5 rounded-xl bg-zinc-900 text-white text-xs">{{ toast }}</div>
+    <div
+      v-if="toast"
+      class="fixed bottom-5 right-5 z-50 max-w-md px-4 py-2.5 rounded-xl bg-zinc-900 text-white text-xs shadow-lg border border-zinc-700/60"
+    >
+      {{ toast }}
+    </div>
 
     <template v-if="view">
       <!-- [P0-12] Corrupted Ledger Circuit-Breaker Banner -->
@@ -437,11 +453,12 @@ onMounted(loadSettings)
           <button
             type="button"
             data-testid="confirm-l1-pricing-btn"
-            class="px-3.5 py-2 rounded-lg border border-zinc-900 bg-white text-zinc-900 font-medium hover:bg-zinc-900 hover:text-white transition-colors disabled:opacity-50"
+            class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-zinc-900 bg-white text-zinc-900 font-medium hover:bg-zinc-900 hover:text-white transition-colors disabled:opacity-50"
             :disabled="confirmingPricing"
             @click="handleConfirmL1Pricing"
           >
-            {{ confirmingPricing ? '确认中...' : '单独确认绑定当前端点与费率' }}
+            <Loader2 v-if="confirmingPricing" class="w-3.5 h-3.5 animate-spin" />
+            <span>{{ confirmingPricing ? '确认中...' : '单独确认绑定当前端点与费率' }}</span>
           </button>
         </div>
 
@@ -532,18 +549,21 @@ onMounted(loadSettings)
         <div class="flex items-center gap-2.5">
           <button
             type="button"
-            class="px-3.5 py-1.5 rounded-lg border border-zinc-300 bg-white text-xs text-zinc-800 hover:bg-zinc-50 disabled:opacity-50"
+            class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg border border-zinc-300 bg-white text-xs text-zinc-800 hover:bg-zinc-50 disabled:opacity-50"
             :disabled="loadingDemo"
             @click="handleLoadDemo"
           >
-            {{ loadingDemo ? '加载中...' : '加载演示数据' }}
+            <Loader2 v-if="loadingDemo" class="w-3.5 h-3.5 animate-spin" />
+            <span>{{ loadingDemo ? '加载中...' : '加载演示数据' }}</span>
           </button>
           <button
             type="button"
-            class="px-3.5 py-1.5 rounded-lg bg-zinc-900 text-white text-xs hover:bg-zinc-800"
+            class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-zinc-900 text-white text-xs hover:bg-zinc-800 disabled:opacity-50"
+            :disabled="loadingClearPreview"
             @click="openClearDemoModal"
           >
-            清理演示数据
+            <Loader2 v-if="loadingClearPreview" class="w-3.5 h-3.5 animate-spin" />
+            <span>{{ loadingClearPreview ? '统计中...' : '清理演示数据' }}</span>
           </button>
         </div>
       </section>

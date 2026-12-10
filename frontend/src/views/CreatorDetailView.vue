@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { ArrowLeft, RefreshCw } from 'lucide-vue-next'
 import { apiClient } from '../api/client'
@@ -13,26 +13,61 @@ const route = useRoute()
 const detail = ref<CreatorDetailResponse | null>(null)
 const loading = ref(true)
 const scanning = ref(false)
+const scanNotice = ref<{ tone: 'info' | 'success' | 'error'; text: string } | null>(null)
+let disposed = false
 
 const creatorId = computed(() => Number(route.params.id))
 
-async function loadCreator() {
+async function loadCreator(silent = false) {
   if (!creatorId.value) return
-  loading.value = true
+  if (!silent) loading.value = true
   try {
     detail.value = await apiClient.getCreatorDetail(creatorId.value)
   } finally {
-    loading.value = false
+    if (!silent) loading.value = false
   }
 }
 
 async function handleScan() {
+  if (scanning.value || !creatorId.value) return
   scanning.value = true
+  scanNotice.value = { tone: 'info', text: '正在后台抓取该账号数据，通常需要 5~15 秒，请稍候...' }
   try {
-    await apiClient.triggerScan(`creator:${creatorId.value}`)
-    setTimeout(loadCreator, 700)
+    const trig = await apiClient.triggerScan(`creator:${creatorId.value}`)
+    const scanId = trig.scan_id
+    for (let i = 0; i < 60; i += 1) {
+      if (disposed) return
+      await new Promise((resolve) => setTimeout(resolve, 1000))
+      if (disposed) return
+      const scans = await apiClient.listScans(15)
+      const hit = scans.items.find((s) => Number(s.id) === Number(scanId))
+      if (!hit || hit.status === 'pending' || hit.status === 'running') continue
+      await loadCreator(true)
+      if (hit.status === 'completed') {
+        scanNotice.value = {
+          tone: 'success',
+          text: `扫描完成：已同步 ${hit.works_upserted ?? 0} 条作品，检出 ${hit.booms_found ?? 0} 条爆款`,
+        }
+      } else {
+        const errs = Array.isArray(hit.error_details) ? hit.error_details : []
+        const firstErr = errs[0]?.error || hit.status
+        scanNotice.value = {
+          tone: 'error',
+          text: `扫描失败：${firstErr}（可重试）`,
+        }
+      }
+      return
+    }
+    if (!disposed) {
+      await loadCreator(true)
+      scanNotice.value = { tone: 'info', text: '扫描仍在后台执行，请稍后刷新页面查看结果' }
+    }
+  } catch (err: any) {
+    if (!disposed) {
+      scanNotice.value = { tone: 'error', text: `触发扫描失败：${err?.message || '未知错误'}` }
+    }
   } finally {
-    scanning.value = false
+    if (!disposed) scanning.value = false
   }
 }
 
@@ -41,8 +76,14 @@ const maxWorkLikes = computed(() => {
   return Math.max(...detail.value.works.slice(0, 20).map((w) => w.likes || 1), 1)
 })
 
-watch(() => route.params.id, loadCreator)
-onMounted(loadCreator)
+watch(() => route.params.id, () => {
+  scanNotice.value = null
+  loadCreator()
+})
+onMounted(() => loadCreator())
+onUnmounted(() => {
+  disposed = true
+})
 </script>
 
 <template>
@@ -80,8 +121,22 @@ onMounted(loadCreator)
             @click="handleScan"
           >
             <RefreshCw class="w-3.5 h-3.5" :class="scanning ? 'animate-spin' : ''" />
-            <span>扫描该账号</span>
+            <span>{{ scanning ? '扫描中...' : '扫描该账号' }}</span>
           </button>
+        </div>
+
+        <div
+          v-if="scanNotice"
+          class="px-3.5 py-2.5 rounded-xl text-xs border"
+          :class="
+            scanNotice.tone === 'error'
+              ? 'bg-red-50/70 border-red-200 text-red-700'
+              : scanNotice.tone === 'success'
+                ? 'bg-emerald-50/70 border-emerald-200 text-emerald-800'
+                : 'bg-zinc-50 border-zinc-200 text-zinc-600'
+          "
+        >
+          {{ scanNotice.text }}
         </div>
 
         <div class="grid grid-cols-2 sm:grid-cols-4 gap-4 pt-2 border-t border-zinc-100">

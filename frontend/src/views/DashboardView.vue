@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onMounted, onUnmounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import { Bookmark, Heart, MessageCircle, RefreshCw, Share2 } from 'lucide-vue-next'
 import { apiClient } from '../api/client'
@@ -15,29 +15,64 @@ const scanning = ref(false)
 const seeding = ref(false)
 const includeDemo = ref(true)
 const errorMsg = ref('')
+const scanNotice = ref<{ tone: 'info' | 'success' | 'error'; text: string } | null>(null)
 const data = ref<DashboardResponse | null>(null)
+let disposed = false
 
-async function loadDashboard() {
-  loading.value = true
+async function loadDashboard(silent = false) {
+  if (!silent) loading.value = true
   errorMsg.value = ''
   try {
     data.value = await apiClient.getDashboard(includeDemo.value)
   } catch (err: any) {
     errorMsg.value = err?.message || '加载仪表盘失败'
   } finally {
-    loading.value = false
+    if (!silent) loading.value = false
   }
 }
 
 async function handleTriggerScan() {
+  if (scanning.value) return
   scanning.value = true
+  errorMsg.value = ''
+  scanNotice.value = { tone: 'info', text: '正在后台扫描全部创作者，请稍候...' }
   try {
-    await apiClient.triggerScan('all')
-    setTimeout(loadDashboard, 600)
+    const trig = await apiClient.triggerScan('all')
+    const scanId = trig.scan_id
+    for (let i = 0; i < 90; i += 1) {
+      if (disposed) return
+      await new Promise((resolve) => setTimeout(resolve, 1000))
+      if (disposed) return
+      const scans = await apiClient.listScans(15)
+      const hit = scans.items.find((s) => Number(s.id) === Number(scanId))
+      if (!hit || hit.status === 'pending' || hit.status === 'running') continue
+      await loadDashboard(true)
+      if (hit.status === 'completed') {
+        scanNotice.value = {
+          tone: 'success',
+          text: `全量扫描完成：成功 ${hit.success_count ?? 0}/${hit.total_creators ?? 0} 个账号，同步 ${hit.works_upserted ?? 0} 条作品，检出 ${hit.booms_found ?? 0} 条爆款`,
+        }
+      } else {
+        const errs = Array.isArray(hit.error_details) ? hit.error_details : []
+        const firstErr = errs[0]?.error || hit.status
+        scanNotice.value = {
+          tone: 'error',
+          text: `扫描结束（${hit.status}）：${firstErr}`,
+        }
+      }
+      return
+    }
+    if (!disposed) {
+      await loadDashboard(true)
+      scanNotice.value = { tone: 'info', text: '扫描仍在后台执行，请稍后刷新查看' }
+    }
   } catch (err: any) {
-    errorMsg.value = err?.message || '触发扫描失败'
+    if (!disposed) {
+      errorMsg.value = err?.message || '触发扫描失败'
+      scanNotice.value = null
+    }
   } finally {
-    scanning.value = false
+    if (!disposed) scanning.value = false
   }
 }
 
@@ -53,7 +88,10 @@ async function handleLoadDemo() {
   }
 }
 
-onMounted(loadDashboard)
+onMounted(() => loadDashboard())
+onUnmounted(() => {
+  disposed = true
+})
 </script>
 
 <template>
@@ -68,7 +106,7 @@ onMounted(loadDashboard)
             v-model="includeDemo"
             type="checkbox"
             class="rounded border-zinc-300 text-zinc-900 focus:ring-zinc-400"
-            @change="loadDashboard"
+            @change="() => loadDashboard()"
           />
           <span>含演示数据</span>
         </label>
@@ -109,9 +147,23 @@ onMounted(loadDashboard)
           @click="handleTriggerScan"
         >
           <RefreshCw class="w-3.5 h-3.5" :class="scanning ? 'animate-spin' : ''" />
-          <span>{{ scanning ? '扫描排队中...' : '立即扫描' }}</span>
+          <span>{{ scanning ? '扫描中...' : '立即扫描' }}</span>
         </button>
       </div>
+    </div>
+
+    <div
+      v-if="scanNotice"
+      class="px-3.5 py-2.5 rounded-xl text-xs border"
+      :class="
+        scanNotice.tone === 'error'
+          ? 'bg-red-50/70 border-red-200 text-red-700'
+          : scanNotice.tone === 'success'
+            ? 'bg-emerald-50/70 border-emerald-200 text-emerald-800'
+            : 'bg-zinc-50 border-zinc-200 text-zinc-600'
+      "
+    >
+      {{ scanNotice.text }}
     </div>
 
     <div v-if="errorMsg" class="p-3 rounded-xl bg-zinc-100 border border-zinc-300 text-xs text-zinc-700">

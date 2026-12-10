@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { Loader2 } from 'lucide-vue-next'
+
 defineProps<{
   open: boolean
   title: string
@@ -33,11 +35,12 @@ defineEmits<{
         </button>
         <button
           type="button"
-          class="px-3.5 py-1.5 rounded-lg text-sm bg-zinc-900 text-white hover:bg-zinc-800 disabled:opacity-50"
+          class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-sm bg-zinc-900 text-white hover:bg-zinc-800 disabled:opacity-50"
           :disabled="loading"
           @click="$emit('confirm')"
         >
-          {{ loading ? '处理中...' : confirmLabel || '确认执行' }}
+          <Loader2 v-if="loading" class="w-3.5 h-3.5 animate-spin" />
+          <span>{{ loading ? '处理中...' : confirmLabel || '确认执行' }}</span>
         </button>
       </div>
     </div>

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
-import { Bookmark, Heart, MessageCircle, Search, Share2 } from 'lucide-vue-next'
+import { Bookmark, Heart, Loader2, MessageCircle, Search, Share2 } from 'lucide-vue-next'
 import { apiClient } from '../api/client'
 import type { WorkItem } from '../api/types'
 import CoverImage from '../components/CoverImage.vue'
@@ -134,10 +134,12 @@ onMounted(() => fetchWorks(false))
 
       <button
         type="button"
-        class="px-3.5 py-1.5 rounded-lg bg-zinc-900 text-white text-xs font-medium hover:bg-zinc-800"
+        class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-zinc-900 text-white text-xs font-medium hover:bg-zinc-800 disabled:opacity-50"
+        :disabled="loading"
         @click="fetchWorks(true)"
       >
-        筛选
+        <Loader2 v-if="loading" class="w-3.5 h-3.5 animate-spin" />
+        <span>{{ loading ? '筛选中...' : '筛选' }}</span>
       </button>
     </div>
 

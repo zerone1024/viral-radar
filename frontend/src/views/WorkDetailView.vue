@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
-import { ArrowLeft, Copy, ExternalLink, Sparkles } from 'lucide-vue-next'
+import { ArrowLeft, Check, Copy, ExternalLink, Loader2, Sparkles } from 'lucide-vue-next'
 import { apiClient } from '../api/client'
 import type { WorkDetailResponse } from '../api/types'
 import CoverImage from '../components/CoverImage.vue'
@@ -20,9 +20,32 @@ const transcriptDirty = ref(false)
 const statusToast = ref('')
 const savingTranscript = ref(false)
 const savingSop = ref(false)
+const regrading = ref(false)
+const runningL1 = ref(false)
+const runningL2 = ref(false)
+const extractingTranscript = ref(false)
+const copiedMarkdown = ref(false)
+const l1Banner = ref<{ tone: 'info' | 'success' | 'error'; text: string } | null>(null)
+const l2Banner = ref<{ tone: 'info' | 'success' | 'error'; text: string } | null>(null)
+const transcriptBanner = ref<{ tone: 'info' | 'success' | 'error'; text: string } | null>(null)
 let latestLoadSeq = 0
+let disposed = false
 
 const workId = computed(() => Number(route.params.id))
+
+const isL1Busy = computed(() => {
+  const qst = detail.value?.l1_state?.queue?.status
+  return runningL1.value || qst === 'pending' || qst === 'processing'
+})
+const isL2Busy = computed(() => {
+  const qst = detail.value?.l2_state?.queue?.status
+  return runningL2.value || qst === 'pending' || qst === 'processing'
+})
+const isTranscriptBusy = computed(() => {
+  const qst = detail.value?.transcript_state?.queue?.status
+  const tst = detail.value?.transcript?.status
+  return extractingTranscript.value || qst === 'pending' || qst === 'processing' || tst === 'processing'
+})
 
 const safeExternalWorkUrl = computed(() => {
   const w = detail.value?.work
@@ -44,6 +67,12 @@ async function loadDetail(preserveEditorOnSameWork = false) {
     manualTranscriptText.value = ''
     transcriptDirty.value = false
     showFrozenSamples.value = false
+    l1Banner.value = null
+    l2Banner.value = null
+    transcriptBanner.value = null
+    runningL1.value = false
+    runningL2.value = false
+    extractingTranscript.value = false
   }
   loading.value = switchingWork || !detail.value
 
@@ -78,17 +107,21 @@ watch(
 onMounted(() => {
   loadDetail(false)
 })
+onUnmounted(() => {
+  disposed = true
+})
 
 function notify(msg: string) {
   statusToast.value = msg
   setTimeout(() => {
     if (statusToast.value === msg) statusToast.value = ''
-  }, 3500)
+  }, 4000)
 }
 
 async function handleRegrade() {
   const targetId = loadedWorkId.value
-  if (!targetId || targetId !== workId.value) return
+  if (!targetId || targetId !== workId.value || regrading.value) return
+  regrading.value = true
   try {
     const res = await apiClient.regradeWork(targetId)
     if (workId.value === targetId && res.work.id === targetId) {
@@ -98,53 +131,93 @@ async function handleRegrade() {
     }
   } catch (err: any) {
     if (workId.value === targetId) notify(`重判失败: ${err?.message}`)
+  } finally {
+    regrading.value = false
   }
 }
 
-async function pollAnalysisResult(targetId: number, level: 'L1' | 'L2', expectAutoTranscript = false) {
+async function pollAnalysisResult(
+  targetId: number,
+  level: 'L1' | 'L2',
+  expectAutoTranscript = false,
+  prevUpdatedAt: string | null = null
+) {
   let announcedTranscript = !expectAutoTranscript
-  for (let i = 0; i < 90; i += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 1500))
-    if (workId.value !== targetId) return
-    await loadDetail(true)
-    const d = detail.value
-    if (!d || d.work.id !== targetId) return
-    if (level === 'L2' && !announcedTranscript && d.transcript?.status === 'completed' && d.transcript.content) {
-      announcedTranscript = true
-      if (!transcriptDirty.value) {
-        manualTranscriptText.value = d.transcript.content
+  try {
+    for (let i = 0; i < 90; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 1500))
+      if (disposed || workId.value !== targetId) return
+      await loadDetail(true)
+      const d = detail.value
+      if (!d || d.work.id !== targetId) return
+
+      if (level === 'L2' && !announcedTranscript) {
+        const tst = d.transcript?.status
+        if (tst === 'completed' && d.transcript?.content) {
+          announcedTranscript = true
+          if (!transcriptDirty.value) {
+            manualTranscriptText.value = d.transcript.content
+          }
+          transcriptBanner.value = { tone: 'success', text: '逐字稿已自动提取并回填保存！' }
+          l2Banner.value = { tone: 'info', text: '逐字稿已提取完成，正在结合全文执行 DeepSeek L2 深度拆解...' }
+          notify('逐字稿已自动提取并保存，正在执行 DeepSeek L2 拆解...')
+        } else if (tst === 'failed' || tst === 'skipped_unconfigured') {
+          announcedTranscript = true
+          transcriptBanner.value = {
+            tone: 'error',
+            text: `逐字稿未能自动提取（${d.transcript?.error_message || tst}），L2 将基于标题与数据继续拆解`,
+          }
+        }
       }
-      notify('逐字稿已自动提取并填充保存，正在结合逐字稿执行 DeepSeek L2 深度拆解...')
+
+      const q = level === 'L1' ? d.l1_state?.queue : d.l2_state?.queue
+      const analysisObj = level === 'L1' ? d.l1_analysis : d.l2_analysis
+      const updatedChanged = !prevUpdatedAt || (analysisObj?.updated_at && analysisObj.updated_at !== prevUpdatedAt)
+      if (analysisObj && (!q || q.status === 'completed') && (updatedChanged || i >= 2)) {
+        const doneMsg = level === 'L1' ? 'DeepSeek L1 快评已生成并更新！' : 'DeepSeek L2 深度拆解已完成并同步至页面！'
+        if (level === 'L1') l1Banner.value = { tone: 'success', text: doneMsg }
+        else l2Banner.value = { tone: 'success', text: doneMsg }
+        notify(doneMsg)
+        return
+      }
+      if (q && (q.status === 'failed' || q.status === 'cancelled')) {
+        const failMsg = `${level} 分析未完成（${q.status}${q.error_message ? `: ${q.error_message}` : ''}）`
+        if (level === 'L1') l1Banner.value = { tone: 'error', text: failMsg }
+        else l2Banner.value = { tone: 'error', text: failMsg }
+        notify(failMsg)
+        return
+      }
     }
-    const q = level === 'L1' ? d.l1_state?.queue : d.l2_state?.queue
-    if (level === 'L1' && d.l1_analysis && (!q || q.status === 'completed')) {
-      notify('DeepSeek L1 快评已完成')
-      return
-    }
-    if (level === 'L2' && d.l2_analysis && (!q || q.status === 'completed')) {
-      notify('DeepSeek L2 深度拆解已完成并同步至页面')
-      return
-    }
-    if (q && (q.status === 'failed' || q.status === 'cancelled')) {
-      notify(`${level} 分析未完成（${q.status}${q.error_message ? `: ${q.error_message}` : ''}）`)
-      return
-    }
+    const timeoutMsg = `${level} 仍在后台队列执行中，请稍后刷新查看最新结果`
+    if (level === 'L1') l1Banner.value = { tone: 'info', text: timeoutMsg }
+    else l2Banner.value = { tone: 'info', text: timeoutMsg }
+  } finally {
+    if (level === 'L1') runningL1.value = false
+    else runningL2.value = false
   }
 }
 
 async function handleRunL1() {
   const targetId = loadedWorkId.value
-  if (!targetId || targetId !== workId.value) return
+  if (!targetId || targetId !== workId.value || isL1Busy.value) return
+  runningL1.value = true
+  const prevUpdated = detail.value?.l1_analysis?.updated_at || null
+  l1Banner.value = { tone: 'info', text: '正在提交 DeepSeek 生成 L1 快评，请稍候（约 3~8 秒）...' }
   try {
     await apiClient.triggerWorkL1(targetId)
     if (workId.value === targetId) {
       notify('L1 快评已提交 DeepSeek，正在生成...')
       await loadDetail(true)
-      pollAnalysisResult(targetId, 'L1')
+      void pollAnalysisResult(targetId, 'L1', false, prevUpdated)
+    } else {
+      runningL1.value = false
     }
   } catch (err: any) {
+    runningL1.value = false
     if (workId.value === targetId) {
-      notify(`L1 触发受阻 (${err?.status || ''}): ${err?.message}`)
+      const msg = `L1 触发受阻 (${err?.status || ''}): ${err?.message}`
+      l1Banner.value = { tone: 'error', text: msg }
+      notify(msg)
       await loadDetail(true)
     }
   }
@@ -152,21 +225,34 @@ async function handleRunL1() {
 
 async function handleEnqueueL2() {
   const targetId = loadedWorkId.value
-  if (!targetId || targetId !== workId.value) return
+  if (!targetId || targetId !== workId.value || isL2Busy.value) return
+  runningL2.value = true
+  const prevUpdated = detail.value?.l2_analysis?.updated_at || null
+  l2Banner.value = { tone: 'info', text: '正在提交 L2 深度拆解任务...' }
   try {
     const res = await apiClient.triggerWorkL2(targetId)
     if (workId.value === targetId) {
       const autoTr = Boolean(res?.transcript_auto_triggered)
-      notify(
-        autoTr
-          ? '正在自动提取逐字稿并填充保存，完成后立即结合逐字稿执行 DeepSeek L2 深度拆解...'
-          : 'L2 深度拆解已入队，正在结合逐字稿执行并回写...'
-      )
+      const msg = autoTr
+        ? '正在自动提取视频逐字稿并保存，随后立即结合全文执行 DeepSeek L2 深度拆解（约 20~45 秒）...'
+        : 'L2 深度拆解任务已入队，正在结合逐字稿执行 DeepSeek 拆解（约 8~20 秒）...'
+      l2Banner.value = { tone: 'info', text: msg }
+      if (autoTr) {
+        transcriptBanner.value = { tone: 'info', text: 'L2 已联动触发逐字稿提取，完成后将自动填充到下方文本框...' }
+      }
+      notify(msg)
       await loadDetail(true)
-      pollAnalysisResult(targetId, 'L2', autoTr)
+      void pollAnalysisResult(targetId, 'L2', autoTr, prevUpdated)
+    } else {
+      runningL2.value = false
     }
   } catch (err: any) {
-    if (workId.value === targetId) notify(`L2 入队失败: ${err?.message}`)
+    runningL2.value = false
+    if (workId.value === targetId) {
+      const msg = `L2 入队失败: ${err?.message}`
+      l2Banner.value = { tone: 'error', text: msg }
+      notify(msg)
+    }
   }
 }
 
@@ -196,41 +282,62 @@ async function handleSaveTranscript() {
   }
 }
 
-async function pollTranscriptResult(targetId: number) {
-  for (let i = 0; i < 60; i += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 2000))
-    if (workId.value !== targetId) return
-    await loadDetail(false)
-    const st = detail.value?.transcript?.status
-    if (st === 'completed') {
-      notify('逐字稿自动提取完成！')
-      return
+async function pollTranscriptResult(targetId: number, prevUpdatedAt: string | null = null) {
+  try {
+    for (let i = 0; i < 60; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 2000))
+      if (disposed || workId.value !== targetId) return
+      await loadDetail(false)
+      const tr = detail.value?.transcript
+      const qst = detail.value?.transcript_state?.queue?.status
+      const st = tr?.status
+      const updatedChanged = !prevUpdatedAt || (tr?.updated_at && tr.updated_at !== prevUpdatedAt)
+      if (st === 'completed' && (!qst || qst === 'completed') && (updatedChanged || i >= 2)) {
+        transcriptBanner.value = { tone: 'success', text: `逐字稿提取完成（共 ${tr?.content?.length || 0} 字），已自动填充并保存！` }
+        notify('逐字稿自动提取完成！')
+        return
+      }
+      if (st === 'failed' || st === 'skipped_unconfigured') {
+        const err = tr?.error_message || st
+        transcriptBanner.value = { tone: 'error', text: `逐字稿提取未完成：${err}` }
+        notify(`逐字稿提取未完成（${err}）`)
+        return
+      }
+      if (st === 'not_applicable') {
+        transcriptBanner.value = { tone: 'info', text: '纯图文作品无需语音转文字' }
+        notify('纯图文作品无需语音转文字')
+        return
+      }
     }
-    if (st === 'failed' || st === 'skipped_unconfigured') {
-      const err = detail.value?.transcript?.error_message || st
-      notify(`逐字稿提取未完成（${err}）`)
-      return
-    }
-    if (st === 'not_applicable') {
-      notify('纯图文作品无需语音转文字')
-      return
-    }
+    transcriptBanner.value = { tone: 'info', text: '逐字稿仍在后台转写中，请稍后刷新查看' }
+  } finally {
+    extractingTranscript.value = false
   }
 }
 
 async function handleExtractTranscript() {
   const targetId = loadedWorkId.value
-  if (!targetId || targetId !== workId.value) return
+  if (!targetId || targetId !== workId.value || isTranscriptBusy.value) return
+  extractingTranscript.value = true
+  const prevUpdated = detail.value?.transcript?.updated_at || null
+  transcriptBanner.value = { tone: 'info', text: '正在调用云端/本机 ASR 语音转写，请稍候（通常需要 10~35 秒）...' }
   try {
     await apiClient.triggerTranscriptExtract(targetId, false)
     if (workId.value === targetId) {
       transcriptDirty.value = false
-      notify('已触发逐字稿提取，云端/本机 ASR 正在高精度转写（约 5~25 秒）...')
+      notify('已触发逐字稿提取，正在高精度转写中...')
       await loadDetail(true)
-      pollTranscriptResult(targetId)
+      void pollTranscriptResult(targetId, prevUpdated)
+    } else {
+      extractingTranscript.value = false
     }
   } catch (err: any) {
-    if (workId.value === targetId) notify(`触发提取失败: ${err?.message}`)
+    extractingTranscript.value = false
+    if (workId.value === targetId) {
+      const msg = `触发提取失败: ${err?.message}`
+      transcriptBanner.value = { tone: 'error', text: msg }
+      notify(msg)
+    }
   }
 }
 
@@ -280,6 +387,10 @@ async function handleCopyMarkdown() {
   if (navigator.clipboard?.writeText) {
     await navigator.clipboard.writeText(md)
   }
+  copiedMarkdown.value = true
+  setTimeout(() => {
+    copiedMarkdown.value = false
+  }, 2000)
   notify('已复制完整拆解 Markdown')
 }
 
@@ -299,22 +410,29 @@ const maxSnapMetric = computed(() => {
       <div v-if="detail" class="flex items-center gap-2">
         <button
           type="button"
-          class="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-zinc-200 bg-white text-xs text-zinc-700 hover:bg-zinc-50"
+          class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-zinc-200 bg-white text-xs text-zinc-700 hover:bg-zinc-50 transition-colors"
           @click="handleCopyMarkdown"
         >
-          <Copy class="w-3.5 h-3.5" /> 导出 Markdown
+          <Check v-if="copiedMarkdown" class="w-3.5 h-3.5 text-emerald-600" />
+          <Copy v-else class="w-3.5 h-3.5" />
+          <span>{{ copiedMarkdown ? '已复制 Markdown' : '导出 Markdown' }}</span>
         </button>
         <button
           type="button"
-          class="px-3 py-1.5 rounded-lg border border-zinc-200 bg-white text-xs text-zinc-700 hover:bg-zinc-50"
+          class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-zinc-200 bg-white text-xs text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
+          :disabled="regrading"
           @click="handleRegrade"
         >
-          重判等级
+          <Loader2 v-if="regrading" class="w-3.5 h-3.5 animate-spin" />
+          <span>{{ regrading ? '重判中...' : '重判等级' }}</span>
         </button>
       </div>
     </div>
 
-    <div v-if="statusToast" class="px-4 py-2.5 rounded-xl bg-zinc-900 text-white text-xs">
+    <div
+      v-if="statusToast"
+      class="fixed bottom-5 right-5 z-50 max-w-md px-4 py-2.5 rounded-xl bg-zinc-900 text-white text-xs shadow-lg border border-zinc-700/60"
+    >
       {{ statusToast }}
     </div>
 
@@ -534,30 +652,66 @@ const maxSnapMetric = computed(() => {
             <button
               v-if="activeTab === 'L1'"
               type="button"
-              class="px-3 py-1 rounded-lg border border-zinc-200 text-xs text-zinc-700 hover:bg-zinc-50"
+              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-zinc-200 text-xs text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
+              :disabled="isL1Busy"
               @click="handleRunL1"
             >
-              {{ detail.l1_analysis ? '重新生成 L1' : '手动触发 L1' }}
+              <Loader2 v-if="isL1Busy" class="w-3.5 h-3.5 animate-spin" />
+              <span>{{ isL1Busy ? 'L1 分析中...' : detail.l1_analysis ? '重新生成 L1' : '手动触发 L1' }}</span>
             </button>
             <template v-else>
               <button
                 v-if="detail.l2_analysis"
                 type="button"
-                class="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-zinc-900 text-white text-xs hover:bg-zinc-800 disabled:opacity-50"
+                class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-900 text-white text-xs hover:bg-zinc-800 disabled:opacity-50"
                 :disabled="savingSop"
                 @click="handleSaveToSop"
               >
-                <Sparkles class="w-3 h-3" /> 沉淀到 SOP 库
+                <Loader2 v-if="savingSop" class="w-3 h-3 animate-spin" />
+                <Sparkles v-else class="w-3 h-3" />
+                <span>{{ savingSop ? '沉淀中...' : '沉淀到 SOP 库' }}</span>
               </button>
               <button
                 type="button"
-                class="px-3 py-1 rounded-lg border border-zinc-200 text-xs text-zinc-700 hover:bg-zinc-50"
+                class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-zinc-200 text-xs text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
+                :disabled="isL2Busy"
                 @click="handleEnqueueL2"
               >
-                {{ detail.l2_analysis ? '重入 L2 队列' : '手动入队 L2' }}
+                <Loader2 v-if="isL2Busy" class="w-3.5 h-3.5 animate-spin" />
+                <span>{{ isL2Busy ? 'L2 分析中...' : detail.l2_analysis ? '重入 L2 队列' : '手动入队 L2' }}</span>
               </button>
             </template>
           </div>
+        </div>
+
+        <!-- Inline L1 / L2 live status bar right inside the analysis card -->
+        <div
+          v-if="activeTab === 'L1' && (l1Banner || isL1Busy)"
+          class="flex items-center gap-2 px-3.5 py-2.5 rounded-xl text-xs border"
+          :class="
+            l1Banner?.tone === 'error'
+              ? 'bg-red-50/70 border-red-200 text-red-700'
+              : l1Banner?.tone === 'success' && !isL1Busy
+                ? 'bg-emerald-50/70 border-emerald-200 text-emerald-800'
+                : 'bg-zinc-50 border-zinc-200 text-zinc-700'
+          "
+        >
+          <Loader2 v-if="isL1Busy" class="w-3.5 h-3.5 animate-spin shrink-0" />
+          <span>{{ l1Banner?.text || 'DeepSeek L1 快评正在后台生成，完成后自动刷新...' }}</span>
+        </div>
+        <div
+          v-if="activeTab === 'L2' && (l2Banner || isL2Busy)"
+          class="flex items-center gap-2 px-3.5 py-2.5 rounded-xl text-xs border"
+          :class="
+            l2Banner?.tone === 'error'
+              ? 'bg-red-50/70 border-red-200 text-red-700'
+              : l2Banner?.tone === 'success' && !isL2Busy
+                ? 'bg-emerald-50/70 border-emerald-200 text-emerald-800'
+                : 'bg-zinc-50 border-zinc-200 text-zinc-700'
+          "
+        >
+          <Loader2 v-if="isL2Busy" class="w-3.5 h-3.5 animate-spin shrink-0" />
+          <span>{{ l2Banner?.text || 'DeepSeek L2 深度拆解正在后台执行，完成后自动刷新...' }}</span>
         </div>
 
         <!-- L1 Tab Content -->
@@ -676,11 +830,28 @@ const maxSnapMetric = computed(() => {
           <button
             v-if="detail.work.content_type === '视频'"
             type="button"
-            class="px-3 py-1 rounded-lg border border-zinc-200 text-xs text-zinc-700 hover:bg-zinc-50"
+            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-zinc-200 text-xs text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
+            :disabled="isTranscriptBusy"
             @click="handleExtractTranscript"
           >
-            自动提取逐字稿
+            <Loader2 v-if="isTranscriptBusy" class="w-3.5 h-3.5 animate-spin" />
+            <span>{{ isTranscriptBusy ? '逐字稿提取中...' : '自动提取逐字稿' }}</span>
           </button>
+        </div>
+
+        <div
+          v-if="transcriptBanner || isTranscriptBusy"
+          class="flex items-center gap-2 px-3.5 py-2.5 rounded-xl text-xs border"
+          :class="
+            transcriptBanner?.tone === 'error'
+              ? 'bg-red-50/70 border-red-200 text-red-700'
+              : transcriptBanner?.tone === 'success' && !isTranscriptBusy
+                ? 'bg-emerald-50/70 border-emerald-200 text-emerald-800'
+                : 'bg-zinc-50 border-zinc-200 text-zinc-700'
+          "
+        >
+          <Loader2 v-if="isTranscriptBusy" class="w-3.5 h-3.5 animate-spin shrink-0" />
+          <span>{{ transcriptBanner?.text || '后台正在调用 ASR 提取视频逐字稿，完成后将自动填充下方文本框...' }}</span>
         </div>
 
         <textarea

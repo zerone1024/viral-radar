@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
-import { Copy, Edit3, Plus, Trash2 } from 'lucide-vue-next'
+import { Check, Copy, Edit3, Loader2, Plus, Trash2 } from 'lucide-vue-next'
 import { apiClient } from '../api/client'
 import type { Platform, SopItem } from '../api/types'
 import EmptyStateCard from '../components/EmptyStateCard.vue'
@@ -17,6 +17,9 @@ const toast = ref('')
 
 const showEditor = ref(false)
 const editingId = ref<number | null>(null)
+const savingSop = ref(false)
+const deletingSopId = ref<number | null>(null)
+const copiedSopId = ref<number | null>(null)
 const form = ref({
   title: '',
   category: '通用',
@@ -88,40 +91,55 @@ function openEdit(item: SopItem) {
 }
 
 async function handleSaveSop() {
-  if (!form.value.title.trim()) return
-  const payload = {
-    title: form.value.title.trim(),
-    category: form.value.category.trim() || '通用',
-    platforms: form.value.platforms,
-    life: form.value.life,
-    hook_formula: form.value.hook_formula,
-    structure_template: form.value.structure_template,
-    triggers: form.value.triggers_text
-      .split(/[,，]/)
-      .map((s) => s.trim())
-      .filter(Boolean),
-    checklist: form.value.checklist_text
-      .split('\n')
-      .map((s) => s.trim())
-      .filter(Boolean),
-    anti_patterns: form.value.anti_patterns,
-    notes: form.value.notes,
+  if (!form.value.title.trim() || savingSop.value) return
+  savingSop.value = true
+  try {
+    const payload = {
+      title: form.value.title.trim(),
+      category: form.value.category.trim() || '通用',
+      platforms: form.value.platforms,
+      life: form.value.life,
+      hook_formula: form.value.hook_formula,
+      structure_template: form.value.structure_template,
+      triggers: form.value.triggers_text
+        .split(/[,，]/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+      checklist: form.value.checklist_text
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean),
+      anti_patterns: form.value.anti_patterns,
+      notes: form.value.notes,
+    }
+    if (editingId.value) {
+      await apiClient.updateSop(editingId.value, payload)
+      notify('SOP 模式已更新（标记为真实研究资产）')
+    } else {
+      await apiClient.createSop(payload)
+      notify('已新建长青/时效 SOP 模式')
+    }
+    showEditor.value = false
+    await loadSops()
+  } catch (err: any) {
+    notify(`保存失败: ${err?.message}`)
+  } finally {
+    savingSop.value = false
   }
-  if (editingId.value) {
-    await apiClient.updateSop(editingId.value, payload)
-    notify('SOP 模式已更新（标记为真实研究资产）')
-  } else {
-    await apiClient.createSop(payload)
-    notify('已新建长青/时效 SOP 模式')
-  }
-  showEditor.value = false
-  await loadSops()
 }
 
 async function handleDeleteSop(item: SopItem) {
-  await apiClient.deleteSop(item.id)
-  notify('SOP 模式已删除')
-  await loadSops()
+  if (deletingSopId.value === item.id) return
+  deletingSopId.value = item.id
+  try {
+    await apiClient.deleteSop(item.id)
+    notify('SOP 模式已删除')
+    await loadSops()
+  } catch (err: any) {
+    notify(`删除失败: ${err?.message}`)
+  } finally {
+    if (deletingSopId.value === item.id) deletingSopId.value = null
+  }
 }
 
 async function handleCopySopMarkdown(item: SopItem) {
@@ -138,6 +156,10 @@ async function handleCopySopMarkdown(item: SopItem) {
   if (navigator.clipboard?.writeText) {
     await navigator.clipboard.writeText(md)
   }
+  copiedSopId.value = item.id
+  setTimeout(() => {
+    if (copiedSopId.value === item.id) copiedSopId.value = null
+  }, 2000)
   notify('已复制 SOP Markdown 卡片')
 }
 
@@ -161,7 +183,12 @@ onMounted(loadSops)
       </button>
     </div>
 
-    <div v-if="toast" class="px-4 py-2.5 rounded-xl bg-zinc-900 text-white text-xs">{{ toast }}</div>
+    <div
+      v-if="toast"
+      class="fixed bottom-5 right-5 z-50 max-w-md px-4 py-2.5 rounded-xl bg-zinc-900 text-white text-xs shadow-lg border border-zinc-700/60"
+    >
+      {{ toast }}
+    </div>
 
     <!-- Filters -->
     <div class="bg-white rounded-2xl border border-zinc-200/80 p-4 flex items-center gap-3 flex-wrap">
@@ -236,7 +263,8 @@ onMounted(loadSops)
                 title="复制 Markdown"
                 @click="handleCopySopMarkdown(item)"
               >
-                <Copy class="w-3.5 h-3.5" />
+                <Check v-if="copiedSopId === item.id" class="w-3.5 h-3.5 text-emerald-600" />
+                <Copy v-else class="w-3.5 h-3.5" />
               </button>
               <button
                 type="button"
@@ -248,11 +276,13 @@ onMounted(loadSops)
               </button>
               <button
                 type="button"
-                class="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-900 hover:bg-zinc-100"
+                class="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-900 hover:bg-zinc-100 disabled:opacity-50"
                 title="删除 SOP"
+                :disabled="deletingSopId === item.id"
                 @click="handleDeleteSop(item)"
               >
-                <Trash2 class="w-3.5 h-3.5" />
+                <Loader2 v-if="deletingSopId === item.id" class="w-3.5 h-3.5 animate-spin" />
+                <Trash2 v-else class="w-3.5 h-3.5" />
               </button>
             </div>
           </div>
@@ -352,10 +382,12 @@ onMounted(loadSops)
           </button>
           <button
             type="button"
-            class="px-3.5 py-1.5 rounded-lg bg-zinc-900 text-white text-xs"
+            class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-zinc-900 text-white text-xs disabled:opacity-50"
+            :disabled="savingSop"
             @click="handleSaveSop"
           >
-            保存 SOP
+            <Loader2 v-if="savingSop" class="w-3.5 h-3.5 animate-spin" />
+            <span>{{ savingSop ? '保存中...' : '保存 SOP' }}</span>
           </button>
         </div>
       </div>
