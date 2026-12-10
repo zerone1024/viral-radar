@@ -1228,7 +1228,7 @@ def test_p1_07_and_p1_09_scheduled_l2_worker_dotenv_and_qushuiyin_readiness_e2e(
 def test_p0_09_live_vite_dev_server_direct_http_navigation_to_api_docs_and_openapi(tmp_path: Path) -> None:
     """[P0-09] Boot live Uvicorn + live Vite dev server and verify via independent HTTP GET:
     1. Direct navigation & refresh to `/api-docs` and `/api-docs?refresh=1` both return HTTP 200 SPA HTML
-       (NOT backend 404), and `/src/views/ApiDocsView.vue` served by Vite contains OpenCLI documentation;
+       (NOT backend 404), and `/src/views/ApiDocsView.vue` served by Vite contains Machine Sync API documentation;
     2. `/api/v1/openapi.json` continues to proxy to backend and return HTTP 200 OpenAPI JSON.
     """
     import os
@@ -1277,9 +1277,9 @@ def test_p0_09_live_vite_dev_server_direct_http_navigation_to_api_docs_and_opena
         assert r_direct.status_code == 200 and "<div id=\"app\"></div>" in r_direct.text
         assert r_refresh.status_code == 200 and "<div id=\"app\"></div>" in r_refresh.text
 
-        # Verify Vite compiles & serves ApiDocsView.vue containing OpenCLI documentation
+        # Verify Vite compiles & serves ApiDocsView.vue containing Machine Sync API documentation
         r_view_mod = httpx.get(f"{vite_base}/src/views/ApiDocsView.vue", timeout=5.0)
-        assert r_view_mod.status_code == 200 and "opencli_sync.py" in r_view_mod.text
+        assert r_view_mod.status_code == 200 and "/api/v1/sync/works" in r_view_mod.text
 
         # 2) `/api/v1/openapi.json` through Vite proxy -> MUST return 200 JSON from FastAPI backend!
         r_openapi = httpx.get(f"{vite_base}/api/v1/openapi.json", timeout=5.0)

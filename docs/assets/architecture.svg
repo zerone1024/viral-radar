@@ -1,0 +1,253 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 660" width="1200" height="660" role="img" aria-label="Viral Radar System Architecture">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FAFAFA"/>
+      <stop offset="100%" stop-color="#F4F4F5"/>
+    </linearGradient>
+    <linearGradient id="darkHeader" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#18181B"/>
+      <stop offset="100%" stop-color="#27272A"/>
+    </linearGradient>
+    <linearGradient id="accentBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#DC2626"/>
+      <stop offset="50%" stop-color="#EA580C"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+    <filter id="cardShadow" x="-4%" y="-4%" width="108%" height="112%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#09090B" flood-opacity="0.06"/>
+    </filter>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#71717A"/>
+    </marker>
+    <marker id="arrowOrange" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#EA580C"/>
+    </marker>
+  </defs>
+
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .title { font-size: 20px; font-weight: 700; fill: #FFFFFF; }
+    .subtitle { font-size: 12px; fill: #A1A1AA; }
+    .col-label { font-size: 11px; font-weight: 700; letter-spacing: 0.08em; fill: #71717A; }
+    .card-title { font-size: 13.5px; font-weight: 700; fill: #18181B; }
+    .card-sub { font-size: 11px; fill: #52525B; }
+    .card-meta { font-size: 10px; fill: #71717A; }
+    .pill-text { font-size: 10px; font-weight: 600; }
+  </style>
+
+  <!-- Canvas Background -->
+  <rect x="0" y="0" width="1200" height="660" rx="18" fill="url(#bgGrad)" stroke="#E4E4E7" stroke-width="1.5"/>
+
+  <!-- Top Header Banner -->
+  <rect x="0" y="0" width="1200" height="72" rx="18" fill="url(#darkHeader)"/>
+  <rect x="0" y="54" width="1200" height="18" fill="url(#darkHeader)"/>
+  <rect x="0" y="69" width="1200" height="3" fill="url(#accentBar)"/>
+
+  <!-- Radar Icon -->
+  <circle cx="42" cy="36" r="14" fill="none" stroke="#EA580C" stroke-width="2"/>
+  <circle cx="42" cy="36" r="8" fill="none" stroke="#F97316" stroke-width="1.5" stroke-opacity="0.7"/>
+  <circle cx="42" cy="36" r="2.8" fill="#EF4444"/>
+  <line x1="42" y1="36" x2="52" y2="27" stroke="#F59E0B" stroke-width="2" stroke-linecap="round"/>
+
+  <text x="70" y="34" class="title">Viral Radar · 系统架构与全链路数据流</text>
+  <text x="70" y="54" class="subtitle">零重型中间件单机架构 · FastAPI + SQLite WAL (10 Tables) + Vue 3 · 跨平台支持 Windows / macOS / Linux / Docker</text>
+
+  <!-- Tier Legend Pills on Top Right -->
+  <rect x="850" y="23" width="96" height="24" rx="12" fill="#DC2626" fill-opacity="0.2" stroke="#EF4444" stroke-width="1"/>
+  <text x="898" y="39" text-anchor="middle" class="pill-text" fill="#FCA5A5">T3 现象级</text>
+  <rect x="956" y="23" width="96" height="24" rx="12" fill="#EA580C" fill-opacity="0.2" stroke="#F97316" stroke-width="1"/>
+  <text x="1004" y="39" text-anchor="middle" class="pill-text" fill="#FDBA74">T2 爆款</text>
+  <rect x="1062" y="23" width="96" height="24" rx="12" fill="#D97706" fill-opacity="0.2" stroke="#F59E0B" stroke-width="1"/>
+  <text x="1110" y="39" text-anchor="middle" class="pill-text" fill="#FDE68A">T1 小爆</text>
+
+  <!-- Column Headers -->
+  <text x="40" y="104" class="col-label">01 · 多平台数据采集层</text>
+  <text x="322" y="104" class="col-label">02 · 量化引擎与核心存储</text>
+  <text x="646" y="104" class="col-label">03 · AI 归因与媒体处理管线</text>
+  <text x="956" y="104" class="col-label">04 · 观测站与资产沉淀</text>
+
+  <!-- ==================== COLUMN 1: DATA SOURCES ==================== -->
+  <!-- Card 1A: TikHub API -->
+  <g filter="url(#cardShadow)">
+    <rect x="36" y="118" width="236" height="162" rx="12" fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1.2"/>
+  </g>
+  <rect x="52" y="134" width="68" height="20" rx="6" fill="#FEF2F2"/>
+  <text x="86" y="148" text-anchor="middle" class="pill-text" fill="#DC2626">主力采集</text>
+  <text x="130" y="149" class="card-title">TikHub API</text>
+  <text x="52" y="172" class="card-sub">• 抖音（支持抖音号/短链自动解析）</text>
+  <text x="52" y="192" class="card-sub">• 小红书（创作者主页 + 笔记详情）</text>
+  <text x="52" y="212" class="card-sub">• YouTube（频道 + 视频指标）</text>
+  <line x1="52" y1="228" x2="256" y2="228" stroke="#F4F4F5" stroke-width="1"/>
+  <text x="52" y="248" class="card-meta">APScheduler 错峰定时扫描</text>
+  <text x="52" y="266" class="card-meta">20:00 抖音 · 20:10 小红书 · 20:20 YT</text>
+
+  <!-- Card 1B: Machine Sync / JSON Import -->
+  <g filter="url(#cardShadow)">
+    <rect x="36" y="302" width="236" height="128" rx="12" fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1.2"/>
+  </g>
+  <rect x="52" y="318" width="68" height="20" rx="6" fill="#F4F4F5"/>
+  <text x="86" y="332" text-anchor="middle" class="pill-text" fill="#3F3F46">外部接入</text>
+  <text x="130" y="333" class="card-title">Sync API &amp; 导入</text>
+  <text x="52" y="356" class="card-sub">• 网页 JSON 一键批量导入</text>
+  <text x="52" y="376" class="card-sub">• Bearer Token 机器同步接口</text>
+  <text x="52" y="396" class="card-meta mono">/api/v1/sync/*（创作者/作品/逐字稿）</text>
+  <text x="52" y="414" class="card-meta">单调水位线防乱序 · 幂等批次去重</text>
+
+  <!-- Card 1C: Demo Mode -->
+  <g filter="url(#cardShadow)">
+    <rect x="36" y="452" width="236" height="106" rx="12" fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1.2" stroke-dasharray="5 3"/>
+  </g>
+  <rect x="52" y="468" width="68" height="20" rx="6" fill="#FFFBEB"/>
+  <text x="86" y="482" text-anchor="middle" class="pill-text" fill="#D97706">零门槛体验</text>
+  <text x="130" y="483" class="card-title">一键演示模式</text>
+  <text x="52" y="506" class="card-sub">不填任何 API Key 即可启动</text>
+  <text x="52" y="526" class="card-sub">内置三平台仿真数据与 SOP</text>
+  <text x="52" y="544" class="card-meta">is_demo 物理分域隔离 · 一键清理</text>
+
+  <!-- ==================== COLUMN 2: SCORING & SQLITE CORE ==================== -->
+  <!-- Card 2A: 3-Signal Scoring Engine -->
+  <g filter="url(#cardShadow)">
+    <rect x="318" y="118" width="276" height="206" rx="12" fill="#FFFFFF" stroke="#EA580C" stroke-width="1.6"/>
+  </g>
+  <rect x="318" y="118" width="276" height="34" rx="12" fill="#FFF7ED"/>
+  <rect x="318" y="140" width="276" height="12" fill="#FFF7ED"/>
+  <text x="336" y="140" class="card-title" fill="#9A3412">⚡ 三信号评分引擎 &amp; 证据冻结</text>
+
+  <text x="336" y="172" class="card-sub"><tspan font-weight="700" fill="#18181B">R 值（相对倍数）</tspan> 当前指标 / 近20条中位数</text>
+  <text x="336" y="194" class="card-sub"><tspan font-weight="700" fill="#18181B">M 值（破圈校验）</tspan> 点赞数 / 账号粉丝数</text>
+  <text x="336" y="216" class="card-sub"><tspan font-weight="700" fill="#18181B">Tier（体量分档）</tspan> C(&lt;1w) B(&lt;10w) A(&lt;100w) S</text>
+
+  <rect x="334" y="232" width="244" height="76" rx="8" fill="#FAFAFA" stroke="#E4E4E7" stroke-width="1"/>
+  <text x="346" y="252" class="card-meta" font-weight="700" fill="#18181B">🔒 证据冻结防回溯偏差</text>
+  <text x="346" y="270" class="card-meta">首次评级永久锁定当时基线、粉丝快照与</text>
+  <text x="346" y="286" class="card-meta">20条中位数样本；后续大盘涨跌不改写历史</text>
+  <text x="346" y="301" class="card-meta mono">T3 (R≥8) · T2 (R≥4) · T1 (R≥2)</text>
+
+  <!-- Card 2B: SQLite WAL 10-Table Core -->
+  <g filter="url(#cardShadow)">
+    <rect x="318" y="346" width="276" height="212" rx="12" fill="#18181B" stroke="#27272A" stroke-width="1.5"/>
+  </g>
+  <text x="338" y="376" font-size="14" font-weight="700" fill="#FFFFFF">🗄️ SQLite WAL 单库内核</text>
+  <text x="338" y="396" font-size="11" fill="#A1A1AA">无需 PostgreSQL / Redis / Celery · 精确 10 张业务表</text>
+
+  <rect x="336" y="410" width="114" height="24" rx="5" fill="#27272A"/>
+  <text x="393" y="426" text-anchor="middle" class="mono" font-size="10.5" fill="#E4E4E7">creators / works</text>
+  <rect x="460" y="410" width="118" height="24" rx="5" fill="#27272A"/>
+  <text x="519" y="426" text-anchor="middle" class="mono" font-size="10.5" fill="#E4E4E7">*_snapshots</text>
+
+  <rect x="336" y="442" width="114" height="24" rx="5" fill="#27272A"/>
+  <text x="393" y="458" text-anchor="middle" class="mono" font-size="10.5" fill="#E4E4E7">analysis_queue</text>
+  <rect x="460" y="442" width="118" height="24" rx="5" fill="#27272A"/>
+  <text x="519" y="458" text-anchor="middle" class="mono" font-size="10.5" fill="#E4E4E7">analyses (L1/L2)</text>
+
+  <rect x="336" y="474" width="114" height="24" rx="5" fill="#27272A"/>
+  <text x="393" y="490" text-anchor="middle" class="mono" font-size="10.5" fill="#E4E4E7">transcripts</text>
+  <rect x="460" y="474" width="118" height="24" rx="5" fill="#27272A"/>
+  <text x="519" y="490" text-anchor="middle" class="mono" font-size="10.5" fill="#E4E4E7">sop_patterns</text>
+
+  <rect x="336" y="506" width="242" height="24" rx="5" fill="#27272A"/>
+  <text x="457" y="522" text-anchor="middle" class="mono" font-size="10.5" fill="#FDBA74">scan_log · app_settings (预算预扣账本)</text>
+  <text x="338" y="548" font-size="10.5" fill="#A1A1AA">单写锁短事务 · 每日 04:30 在线热备 (保留14天)</text>
+
+  <!-- ==================== COLUMN 3: AI & MEDIA PIPELINES ==================== -->
+  <!-- Card 3A: L1 Fast Review -->
+  <g filter="url(#cardShadow)">
+    <rect x="642" y="118" width="268" height="102" rx="12" fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1.2"/>
+  </g>
+  <rect x="658" y="132" width="54" height="19" rx="5" fill="#EFF6FF"/>
+  <text x="685" y="145" text-anchor="middle" class="pill-text" fill="#2563EB">L1 快评</text>
+  <text x="720" y="146" class="card-title">DeepSeek / OpenAI</text>
+  <text x="658" y="168" class="card-sub">严格 6 字段 JSON · 判定长青/时效与爆因</text>
+  <text x="658" y="186" class="card-meta">默认 $0.50/天 硬上限 · 发请求前原子预扣</text>
+  <text x="658" y="204" class="card-meta">防崩溃超支 · 旧备份恢复当日自动冻结</text>
+
+  <!-- Card 3B: L2 Deep Analysis -->
+  <g filter="url(#cardShadow)">
+    <rect x="642" y="232" width="268" height="104" rx="12" fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1.2"/>
+  </g>
+  <rect x="658" y="246" width="54" height="19" rx="5" fill="#FEF3C7"/>
+  <text x="685" y="259" text-anchor="middle" class="pill-text" fill="#B45309">L2 拆解</text>
+  <text x="720" y="260" class="card-title">五维深度拆解引擎</text>
+  <text x="658" y="282" class="card-sub">钩子 · 结构 · 触发点 · 可复制/不可复制</text>
+  <text x="658" y="300" class="card-meta">支持网页直跑 DeepSeek 或外部 Worker API</text>
+  <text x="658" y="318" class="card-meta">UUID 租约防重 · 一键自动沉淀 SOP 模式</text>
+
+  <!-- Card 3C: Cross-platform ASR -->
+  <g filter="url(#cardShadow)">
+    <rect x="642" y="348" width="268" height="106" rx="12" fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1.2"/>
+  </g>
+  <rect x="658" y="362" width="54" height="19" rx="5" fill="#ECFDF5"/>
+  <text x="685" y="375" text-anchor="middle" class="pill-text" fill="#059669">逐字稿</text>
+  <text x="720" y="376" class="card-title">跨平台语音转写 ASR</text>
+  <text x="658" y="398" class="card-sub">Mac mlx-whisper · Win/Linux whisper CLI</text>
+  <text x="658" y="416" class="card-sub">Whisper 云端 API · 百炼 Paraformer-v2</text>
+  <text x="658" y="434" class="card-meta">纯图文免转写 · 人工稿最高优先级不覆盖</text>
+
+  <!-- Card 3D: SafeMediaFetcher -->
+  <g filter="url(#cardShadow)">
+    <rect x="642" y="466" width="268" height="92" rx="12" fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1.2"/>
+  </g>
+  <rect x="658" y="480" width="54" height="19" rx="5" fill="#F4F4F5"/>
+  <text x="685" y="493" text-anchor="middle" class="pill-text" fill="#3F3F46">防破图</text>
+  <text x="720" y="494" class="card-title">SafeMediaFetcher</text>
+  <text x="658" y="516" class="card-sub">抖音 HEIC / JPG 自动转码本地 WebP 缓存</text>
+  <text x="658" y="536" class="card-meta">逐跳公网 IP 绑定防 SSRF · 10MB 流式截断</text>
+
+  <!-- ==================== COLUMN 4: UI & SOP OUTPUT ==================== -->
+  <!-- Card 4A: Vue 3 Observatory -->
+  <g filter="url(#cardShadow)">
+    <rect x="952" y="118" width="212" height="252" rx="12" fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1.2"/>
+  </g>
+  <text x="970" y="146" class="card-title">🖥️ Vue 3 观测站 (8 页面)</text>
+  <text x="970" y="165" class="card-meta">Tailwind CSS v4 · 克制配色体系</text>
+  <line x1="970" y1="178" x2="1146" y2="178" stroke="#F4F4F5" stroke-width="1"/>
+
+  <text x="970" y="200" class="card-sub">1. 仪表盘（三平台总览）</text>
+  <text x="970" y="222" class="card-sub">2. 爆款流（多维筛选排序）</text>
+  <text x="970" y="244" class="card-sub">3. 作品详情（证据+L1/L2+稿）</text>
+  <text x="970" y="266" class="card-sub">4. 创作者管理 &amp; 主页趋势</text>
+  <text x="970" y="288" class="card-sub">5. SOP 选题模式库</text>
+  <text x="970" y="310" class="card-sub">6. 系统设置（阈值/预算）</text>
+  <text x="970" y="332" class="card-sub">7. API Docs / Swagger UI</text>
+  <text x="970" y="356" class="card-meta">支持导出 Markdown 爆款报告</text>
+
+  <!-- Card 4B: SOP Asset Library -->
+  <g filter="url(#cardShadow)">
+    <rect x="952" y="390" width="212" height="168" rx="12" fill="#FFF7ED" stroke="#FDBA74" stroke-width="1.4"/>
+  </g>
+  <text x="970" y="418" class="card-title" fill="#9A3412">📚 可复用 SOP 资产库</text>
+  <text x="970" y="442" class="card-sub">• 提炼爆款钩子公式</text>
+  <text x="970" y="464" class="card-sub">• 结构化叙事模板</text>
+  <text x="970" y="486" class="card-sub">• 拍摄前执行检查单</text>
+  <text x="970" y="508" class="card-sub">• 关联原爆款一键回跳</text>
+  <text x="970" y="534" class="card-meta" fill="#C2410C">长青模式置顶 · 资产永久保护</text>
+
+  <!-- ==================== FLOW ARROWS ==================== -->
+  <!-- Col 1 -> Col 2 -->
+  <path d="M 272 198 L 314 198" fill="none" stroke="#EA580C" stroke-width="2" marker-end="url(#arrowOrange)"/>
+  <path d="M 272 366 L 296 366 L 296 240 L 314 240" fill="none" stroke="#71717A" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <path d="M 272 505 L 302 505 L 302 452 L 314 452" fill="none" stroke="#71717A" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arrow)"/>
+
+  <!-- Col 2A -> Col 2B -->
+  <path d="M 456 324 L 456 342" fill="none" stroke="#EA580C" stroke-width="2" marker-end="url(#arrowOrange)"/>
+
+  <!-- Col 2 -> Col 3 (Bus line) -->
+  <path d="M 594 452 L 618 452" fill="none" stroke="#71717A" stroke-width="1.8"/>
+  <path d="M 618 169 L 618 512" fill="none" stroke="#71717A" stroke-width="1.8"/>
+  <path d="M 618 169 L 638 169" fill="none" stroke="#71717A" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <path d="M 618 284 L 638 284" fill="none" stroke="#71717A" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <path d="M 618 401 L 638 401" fill="none" stroke="#71717A" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <path d="M 618 512 L 638 512" fill="none" stroke="#71717A" stroke-width="1.8" marker-end="url(#arrow)"/>
+
+  <!-- Col 3 -> Col 4 -->
+  <path d="M 910 169 L 930 169 L 930 240 L 948 240" fill="none" stroke="#71717A" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <path d="M 910 284 L 938 284 L 938 474 L 948 474" fill="none" stroke="#EA580C" stroke-width="2" marker-end="url(#arrowOrange)"/>
+  <path d="M 910 401 L 930 401 L 930 265 L 948 265" fill="none" stroke="#71717A" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <path d="M 910 512 L 930 512 L 930 290 L 948 290" fill="none" stroke="#71717A" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <!-- Bottom Security / Deployment Strip -->
+  <rect x="36" y="582" width="1128" height="54" rx="12" fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1.2"/>
+  <text x="56" y="605" font-size="12" font-weight="700" fill="#18181B">🛡️ 生产部署与安全网关（Docker Compose 三容器）</text>
+  <text x="56" y="624" class="card-meta">Caddy HTTPS 反向代理 + Basic Auth 保护管理端 · 后端仅内部 expose 零公网裸露 · Bearer Token 保护机器 API · 全路径密钥脱敏 · SQLite 14天在线热备</text>
+</svg>

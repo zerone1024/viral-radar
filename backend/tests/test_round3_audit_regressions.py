@@ -24,16 +24,6 @@ from app.db.sqlite import SCHEMA_SQL_PATH
 from app.main import create_app
 from tests.conftest import REPO_ROOT
 
-UPSTREAM_FIXTURE_PATH = REPO_ROOT / "backend" / "tests" / "fixtures" / "opencli_upstream_5ee6512a_three_platforms.json"
-
-
-def _load_opencli_sync_module():
-    spec = importlib.util.spec_from_file_location("opencli_sync_r3", REPO_ROOT / "scripts" / "opencli_sync.py")
-    mod = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    spec.loader.exec_module(mod)
-    return mod
-
 
 def _build_legacy_round1_schema_sql() -> str:
     """Reconstruct Round 1 (`32f771d`) DDL prior to `idx_scan_log_unique_batch_claim`."""
@@ -535,21 +525,10 @@ def test_r2_p0_03_partial_batch_retry_without_observed_at_preserves_newer_batch_
     assert [s["snapshot_date"] for s in c2_det["snapshots"]] == ["2026-12-09"]
 
 
-def test_r2_p0_04_opencli_sync_http200_partial_failure_defers_transcripts_and_resumes_to_completion(
-    make_client, tmp_path: Path, monkeypatch
-) -> None:
-    """[R2-P0-04] When `/api/v1/sync/works` returns HTTP 200 `completed_with_errors` (or `running` in-progress claim):
-    - `opencli_sync.py` MUST NOT send `/api/v1/sync/transcripts`, MUST NOT print `synced`, MUST keep `completed=false`
-      with recoverable `batch_id`/`observed_at` and `last_error` in `--state-file`, and MUST exit with code `1`;
-    - Re-running with the same `--state-file` after fault recovery skips `creators`, backfills ONLY the failed creator's works,
-      executes deferred `transcripts`, marks `completed=true`, and exits `0` with all 12 works and 1 transcript persisted.
-    """
-    mod = _load_opencli_sync_module()
+def test_r2_p0_04_sync_creators_inflight_running_batch_exposes_running_status(make_client) -> None:
+    """[R2-P0-04] Active `running` batch claim exposes real `status: "running", in_progress: True` instead of `"ok"`."""
     token = "TOK_R2_P0_04"
     client, c = make_client(sub_dir="r2_p0_04", worker_api_token=token)
-    monkeypatch.setenv("WORKER_API_TOKEN", token)
-
-    # Also verify active `running` batch claim exposes real `status: "running", in_progress: True` instead of `"ok"`
     with c.db.write_transaction() as conn:
         conn.execute(
             "INSERT INTO scan_log(scope, trigger_type, collector_mode, is_demo_domain, external_batch_id, status, total_creators, started_at, created_at) "
@@ -565,105 +544,6 @@ def test_r2_p0_04_opencli_sync_http200_partial_failure_defers_transcripts_and_re
     )
     assert running_resp.status_code == 200
     assert running_resp.json()["status"] == "running" and running_resp.json()["in_progress"] is True
-    assert mod._is_stage_terminal_success(200, running_resp.json()) is False
-
-    # Inject transient write failure ONLY on `youtube` creator during `works` import (creators stage succeeds!)
-    orig_ingest = c.ingestion_service.ingest_creator_batch
-    fail_yt_works = {"active": True}
-    ingested_work_platforms: list[str] = []
-
-    def flaky_yt_works_ingest(**kwargs):
-        posts = kwargs.get("posts") or []
-        if posts:
-            ingested_work_platforms.append(str(kwargs.get("platform")))
-            if kwargs.get("platform") == "youtube" and fail_yt_works["active"]:
-                raise RuntimeError("transient_youtube_sqlite_io_fault")
-        return orig_ingest(**kwargs)
-
-    monkeypatch.setattr(c.ingestion_service, "ingest_creator_batch", flaky_yt_works_ingest)
-
-    http_calls: list[str] = []
-
-    def bridge_post(url: str, tok: str, payload: dict, timeout: float = 30.0):
-        path = "/api/" + url.split("/api/", 1)[1]
-        http_calls.append(path)
-        resp = client.post(path, headers={"Authorization": f"Bearer {tok}"}, json=payload)
-        return resp.status_code, resp.json()
-
-    monkeypatch.setattr(mod, "post_sync_json", bridge_post)
-
-    state_file = tmp_path / "opencli_r2_p0_04_state.json"
-    out1, err1 = io.StringIO(), io.StringIO()
-    monkeypatch.setattr(sys, "stdout", out1)
-    monkeypatch.setattr(sys, "stderr", err1)
-
-    # Run 1: `/sync/works` returns HTTP 200 `completed_with_errors` (2 creators succeeded, 1 youtube failed)
-    rc1 = mod.main(
-        [
-            "--fixture",
-            str(UPSTREAM_FIXTURE_PATH),
-            "--server",
-            "http://local-radar",
-            "--state-file",
-            str(state_file),
-        ]
-    )
-    assert rc1 == 1
-    assert out1.getvalue() == ""
-    assert "completed_with_errors" in err1.getvalue()
-    assert token not in err1.getvalue()
-    # Transcripts stage MUST have been deferred!
-    assert http_calls == ["/api/v1/sync/creators", "/api/v1/sync/works"]
-
-    st1 = json.loads(state_file.read_text(encoding="utf-8"))
-    assert st1["completed"] is False
-    assert st1["stages"] == {"creators": True, "works": False, "transcripts": False}
-    assert st1["last_error"]["stage"] == "works"
-    assert st1["last_error"]["http_status"] == 200
-    assert st1["last_error"]["response"]["status"] == "completed_with_errors"
-    saved_bid = st1["batch_id"]
-    saved_obs = st1["observed_at"]
-
-    # Clear fault and re-run with exact same `--state-file`
-    fail_yt_works["active"] = False
-    ingested_work_platforms.clear()
-    http_calls.clear()
-    out2, err2 = io.StringIO(), io.StringIO()
-    monkeypatch.setattr(sys, "stdout", out2)
-    monkeypatch.setattr(sys, "stderr", err2)
-
-    rc2 = mod.main(
-        [
-            "--fixture",
-            str(UPSTREAM_FIXTURE_PATH),
-            "--server",
-            "http://local-radar",
-            "--state-file",
-            str(state_file),
-        ]
-    )
-    assert rc2 == 0, f"Expected rc2==0, stderr={err2.getvalue()}"
-    # `creators` skipped, ONLY `works` + deferred `transcripts` called, and ONLY missing `youtube` works backfilled!
-    assert http_calls == ["/api/v1/sync/works", "/api/v1/sync/transcripts"]
-    assert ingested_work_platforms == ["youtube"]
-
-    summary2 = json.loads(out2.getvalue())
-    assert summary2["status"] == "synced"
-    assert summary2["batch_id"] == saved_bid and summary2["observed_at"] == saved_obs
-    assert summary2["works_sync"]["status"] == "completed"
-    assert summary2["works_sync"]["creators_processed"] == 1
-    assert summary2["works_sync"]["creators_skipped_already_succeeded"] == 2
-    assert summary2["transcripts_sync"]["status"] == "ok"
-    assert summary2["transcripts_sync"]["transcripts_synced"] == 1
-
-    st2 = json.loads(state_file.read_text(encoding="utf-8"))
-    assert st2["completed"] is True
-    assert st2["stages"] == {"creators": True, "works": True, "transcripts": True}
-
-    all_works = client.get("/api/v1/works?include_demo=false&page_size=50").json()
-    assert all_works["total"] == 12
-    yt_boom_id = next(w["id"] for w in all_works["items"] if w["platform_work_id"] == "yt_oc_vboom")
-    assert "Welcome back to OpenCLI YT Lab." in client.get(f"/api/v1/works/{yt_boom_id}").json()["transcript"]["content"]
 
 
 def test_r2_p0_05_stage_c_corrupted_completion_day_ledger_restore_and_replay_enforces_daily_max_count(
@@ -848,140 +728,6 @@ def test_r2_p0_05_stage_c_corrupted_completion_day_ledger_restore_and_replay_enf
     assert replay_after_stage_a["reconciled_completion_count"] is False
     assert c.l1_service.get_today_ledger_summary("2026-12-10")["completed_count"] == 1
     assert paid_calls["count"] == 0
-
-
-def test_r2_p1_01_douyin_profile_same_nickname_different_uid_and_nickname_only_preserve_known_followers(
-    make_client,
-) -> None:
-    """[R2-P1-01] `opencli douyin profile` returns the logged-in user's own account (`uid=999999`, `nickname=同名AI博主`, `follower_count=77777`).
-    - Different UID + identical nickname (`expected_uid=111111`, `name=同名AI博主`) MUST NOT attach `77777` and MUST preserve known followers;
-    - Nickname-only (`expected_uid=""`, `name=同名AI博主`, no `sec_uid` in profile) MUST NOT attach `77777` and MUST preserve known followers;
-    - Only verifiable identical `uid` or `sec_uid` (without conflict) merges profile `77777`.
-    """
-    mod = _load_opencli_sync_module()
-    token = "TOK_R2_P1_01"
-    client, _c = make_client(sub_dir="r2_p1_01", worker_api_token=token)
-    headers = {"Authorization": f"Bearer {token}"}
-
-    # Pre-seed known followers in DB for both creators sharing the same display nickname
-    client.post(
-        "/api/v1/creators",
-        json={
-            "platform": "douyin",
-            "platform_id": "MS4wLjABAAAA_diff_uid_same_nick",
-            "name": "同名AI博主",
-            "followers": 12000,
-        },
-    )
-    client.post(
-        "/api/v1/creators",
-        json={
-            "platform": "douyin",
-            "platform_id": "MS4wLjABAAAA_nick_only_target",
-            "name": "同名AI博主",
-            "followers": 24000,
-        },
-    )
-
-    logged_in_profile_env = {
-        "ok": True,
-        "data": [
-            {
-                "uid": "999999",
-                "nickname": "同名AI博主",
-                "follower_count": 77777,
-                "following_count": 12,
-                "aweme_count": 30,
-            }
-        ],
-    }
-    videos_env = {
-        "ok": True,
-        "data": [
-            {"index": 1, "aweme_id": "745001", "title": "Base1", "duration": 30, "digg_count": 100},
-            {"index": 2, "aweme_id": "745002", "title": "Base2", "duration": 30, "digg_count": 100},
-            {"index": 3, "aweme_id": "745003", "title": "Base3", "duration": 30, "digg_count": 100},
-            {"index": 4, "aweme_id": "745099", "title": "TestM", "duration": 60, "digg_count": 1200},
-        ],
-    }
-
-    # Case 1: Different UID (`111111` != `999999`) + identical nickname -> followers MUST be None (or fallback_followers)
-    c_diff_uid, posts_diff = mod.parse_douyin_opencli(
-        "MS4wLjABAAAA_diff_uid_same_nick",
-        videos_env,
-        logged_in_profile_env,
-        anchor_epoch=1733700000,
-        fallback_name="同名AI博主",
-        expected_uid="111111",
-    )
-    assert c_diff_uid["followers"] is None
-
-    c_diff_with_fb, _ = mod.parse_douyin_opencli(
-        "MS4wLjABAAAA_diff_uid_same_nick",
-        videos_env,
-        logged_in_profile_env,
-        anchor_epoch=1733700000,
-        fallback_name="同名AI博主",
-        fallback_followers=12000,
-        expected_uid="111111",
-    )
-    assert c_diff_with_fb["followers"] == 12000
-
-    # Case 2: Nickname-only (`expected_uid=""`) -> followers MUST be None (never 77777!)
-    c_nick_only, _ = mod.parse_douyin_opencli(
-        "MS4wLjABAAAA_nick_only_target",
-        videos_env,
-        logged_in_profile_env,
-        anchor_epoch=1733700000,
-        fallback_name="同名AI博主",
-        expected_uid="",
-    )
-    assert c_nick_only["followers"] is None
-
-    # Case 3: Matching UID (`999999`) -> followers=77777; conflicting UID + matching sec_uid -> rejected!
-    c_same_uid, _ = mod.parse_douyin_opencli(
-        "MS4wLjABAAAA_logged_in_self01",
-        videos_env,
-        logged_in_profile_env,
-        anchor_epoch=1733700000,
-        fallback_name="OtherName",
-        expected_uid="999999",
-    )
-    assert c_same_uid["followers"] == 77777
-
-    c_conflict, _ = mod.parse_douyin_opencli(
-        "MS4wLjABAAAA_conflict_target1",
-        videos_env,
-        {
-            "ok": True,
-            "data": [{"uid": "999999", "sec_uid": "MS4wLjABAAAA_conflict_target1", "nickname": "同名AI博主", "follower_count": 77777}],
-        },
-        anchor_epoch=1733700000,
-        expected_uid="111111",
-    )
-    assert c_conflict["followers"] is None
-
-    # Push Case 1 & Case 2 to backend and assert DB followers (12000 & 24000) and M-value denominator are preserved!
-    client.post(
-        "/api/v1/sync/creators",
-        headers=headers,
-        json={"batch_id": "dy-id-b1", "observed_at": "2026-12-09T16:00:00+08:00", "items": [c_diff_uid, c_nick_only]},
-    )
-    client.post(
-        "/api/v1/sync/works",
-        headers=headers,
-        json={
-            "batch_id": "dy-id-b1",
-            "observed_at": "2026-12-09T16:00:00+08:00",
-            "creators": [{**c_diff_uid, "posts": posts_diff}],
-        },
-    )
-    creators_db = {cr["platform_id"]: cr for cr in client.get("/api/v1/creators?platform=douyin&include_demo=false").json()["items"]}
-    assert creators_db["MS4wLjABAAAA_diff_uid_same_nick"]["followers"] == 12000
-    assert creators_db["MS4wLjABAAAA_nick_only_target"]["followers"] == 24000
-    boom_w = next(w for w in client.get("/api/v1/works?platform=douyin&include_demo=false").json()["items"] if w["platform_work_id"] == "745099")
-    # M = 1200 / 12000 = 0.10 (NOT 1200 / 77777 = 0.0154!)
-    assert abs(float(boom_w["m_value"]) - 0.10) < 1e-6
 
 
 def test_r2_p1_02_sync_transcripts_before_works_partial_missing_and_manual_preservation(

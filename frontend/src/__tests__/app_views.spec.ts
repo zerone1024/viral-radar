@@ -51,14 +51,13 @@ describe('Frontend 8-Page & Restrained Visual Spec (AC-14)', () => {
     expect(img.attributes('src')).toBe('/api/v1/media/covers/42')
   })
 
-  it('renders ApiDocsView (/api-docs) with Worker API, lease_token, Sync API, opencli_sync.py, and OpenAPI JSON link', () => {
+  it('renders ApiDocsView (/api-docs) with Worker API, lease_token, Sync API, and OpenAPI JSON link', () => {
     const wrapper = mount(ApiDocsView)
     const text = wrapper.text()
     expect(text).toContain('/api/v1/worker/l2/claim')
     expect(text).toContain('lease_token')
     expect(text).toContain('Authorization: Bearer')
     expect(text).toContain('/api/v1/sync/works')
-    expect(text).toContain('scripts/opencli_sync.py')
     const links = wrapper.findAll('a').map((a) => a.attributes('href'))
     expect(links).toContain('/api/v1/openapi.json')
   })

@@ -8,7 +8,7 @@ import { ExternalLink, ShieldCheck, Terminal } from 'lucide-vue-next'
       <div>
         <h1 class="text-xl font-semibold text-zinc-900">机器接口与自动化同步文档 (API Docs)</h1>
         <p class="text-xs text-zinc-500 mt-0.5">
-          外部 L2 深度拆解 Worker 与本机 OpenCLI 零成本同步脚本接入规范（Bearer Token 独立鉴权通道）
+          外部 L2 深度拆解 Worker 与 Machine Sync 批量同步接口接入规范（Bearer Token 独立鉴权通道）
         </p>
       </div>
 
@@ -81,16 +81,14 @@ curl -X POST https://localhost:8443/api/v1/worker/l2/claim \
 python3 scripts/l2_worker.py --env-file ./.env --api-base https://localhost:8443 --ca-cert ./caddy_root.crt --mode api --limit 5 --auto-create-sop</pre>
     </section>
 
-    <!-- Sync API & Local OpenCLI Zero-Cost Sync Script -->
+    <!-- Machine Sync API -->
     <section class="bg-white rounded-2xl border border-zinc-200/80 p-6 space-y-4">
       <div class="flex items-center gap-2 text-sm font-semibold text-zinc-900">
         <Terminal class="w-4 h-4" />
-        <h2>3. Machine Sync API 与本机 OpenCLI 零成本同步 (scripts/opencli_sync.py)</h2>
+        <h2>3. Machine Sync API 自动化批量同步接口</h2>
       </div>
       <p class="text-xs text-zinc-600 leading-relaxed">
-        除云端 TikHub API 外，仓库内置零第三方依赖脚本 <code>scripts/opencli_sync.py</code>，直接对接本机
-        <code>opencli</code> 标准 JSON 输出（抖音 <code>user-videos/profile</code>、小红书 <code>user</code>、YouTube
-        <code>channel/video/transcript</code>），自动识别登录墙/风控报错安全退出，并将标准化数据推送至：
+        除内置 TikHub API 自动采集外，系统提供标准化的 Machine Sync API，供外部脚本、定时任务或自动化工作流按批次幂等推送创作者资料、作品数据与逐字稿：
       </p>
       <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs font-mono">
         <div class="p-3 rounded-xl bg-zinc-50 border border-zinc-200/70">POST /api/v1/sync/creators</div>
@@ -99,16 +97,11 @@ python3 scripts/l2_worker.py --env-file ./.env --api-base https://localhost:8443
         <div class="p-3 rounded-xl bg-zinc-50 border border-zinc-200/70">POST /api/v1/sync/import</div>
       </div>
 
-      <pre class="p-4 rounded-xl bg-zinc-900 text-zinc-100 text-xs font-mono overflow-x-auto leading-relaxed"># 预览标准化同步载荷（不发网络请求）
-python3 scripts/opencli_sync.py --platform douyin --creator-id MS4wLjABAAAA_xxx --fetch-profile --dry-run
-
-# 同步单个 YouTube 频道（含视频精准点赞详情与字幕直传逐字稿表）
-WORKER_API_TOKEN=... python3 scripts/opencli_sync.py \
-  --platform youtube --creator-id UC_xxx --fetch-video-details --fetch-transcript \
-  --server http://127.0.0.1:8000
-
-# 按配置文件批量同步三平台对标账号（支持 --state-file 记录分阶段进度以保障重试幂等）
-WORKER_API_TOKEN=... python3 scripts/opencli_sync.py --config creators.json --state-file ./data/opencli_state.json --server https://localhost:8443</pre>
+      <pre class="p-4 rounded-xl bg-zinc-900 text-zinc-100 text-xs font-mono overflow-x-auto leading-relaxed"># 批量推送创作者与作品（按 batch_id + observed_at 幂等防倒退）
+curl -X POST http://127.0.0.1:8000/api/v1/sync/works \
+  -H "Authorization: Bearer $WORKER_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"batch_id": "sync-20261210-01", "creators": [{"platform": "douyin", "platform_id": "MS4wLjABAAAA_xxx", "name": "对标博主", "followers": 50000, "posts": []}]}'</pre>
     </section>
   </div>
 </template>
