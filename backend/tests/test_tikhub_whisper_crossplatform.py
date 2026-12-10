@@ -372,13 +372,14 @@ def test_tikhub_dashscope_qwen3_asr_flash_and_paraformer_v2(tmp_path: Path) -> N
                 return httpx.Response(200, json={"output": {"task_id": f"task_{model_name}", "task_status": "PENDING"}})
             if path == f"/api/v1/tasks/task_{model_name}":
                 if model_name.startswith("qwen"):
+                    # Mirror real DashScope behavior returning http://*.aliyuncs.com -> must auto-upgrade to https://
                     return httpx.Response(
                         200,
                         json={
                             "output": {
                                 "task_status": "SUCCEEDED",
                                 "result": {
-                                    "transcription_url": "https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/res.json"
+                                    "transcription_url": "http://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/res.json"
                                 },
                             }
                         },

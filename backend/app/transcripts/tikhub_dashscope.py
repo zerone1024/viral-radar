@@ -396,6 +396,15 @@ class TikHubDashScopeExtractor:
             if not transcription_url:
                 raise TranscriptExtractionError("dashscope_empty_transcription_url")
 
+            # DashScope real OSS result links often return `http://*.aliyuncs.com/...`;
+            # upgrade to `https://` strictly when host matches allowed vendor suffixes so TLS & SSRF checks stay strict.
+            parsed_tr = urlparse(transcription_url)
+            tr_host = (parsed_tr.hostname or "").lower().rstrip(".")
+            if parsed_tr.scheme.lower() == "http" and any(
+                tr_host == s or tr_host.endswith("." + s) for s in self._vendor_suffixes
+            ):
+                transcription_url = "https://" + transcription_url[len("http://") :]
+
             # Step 6: Fetch transcription_url JSON safely via SafeMediaFetcher
             try:
                 res_deadline = time.monotonic() + self._vendor_deadline_sec
