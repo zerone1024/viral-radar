@@ -11,6 +11,7 @@ import pytest
 
 from app.core.config import AppConfig
 from app.transcripts.base import TranscriptExtractionError
+from app.transcripts.tikhub_dashscope import TikHubDashScopeExtractor
 from app.transcripts.tikhub_local_whisper import TikHubLocalWhisperExtractor, _clean_sensevoice_text
 
 
@@ -315,3 +316,123 @@ assert "--condition-on-previous-text" in args and args[args.index("--condition-o
             work_url="https://www.douyin.com/video/7400000000000000004",
             platform_work_id="7400000000000000004",
         )
+
+
+def test_tikhub_dashscope_qwen3_asr_flash_and_paraformer_v2(tmp_path: Path) -> None:
+    # Readiness check: requires BOTH TIKHUB_API_KEY and DASHSCOPE_API_KEY (preserves AC-11 when unconfigured!)
+    assert AppConfig.from_env({"TIKHUB_API_KEY": "tk_1"}).is_tikhub_dashscope_ready() is False
+    assert AppConfig.from_env({"DASHSCOPE_API_KEY": "ds_1"}).is_tikhub_dashscope_ready() is False
+    cfg_ds = AppConfig.from_env({"TIKHUB_API_KEY": "tk_1", "DASHSCOPE_API_KEY": "ds_1"})
+    assert cfg_ds.is_tikhub_dashscope_ready() is True
+    assert cfg_ds.dashscope_asr_model == "qwen3-asr-flash-filetrans"
+
+    class _StubVendorFetcher(_StubMediaFetcher):
+        def validate_vendor_https_target(self, url: str, **kwargs: Any) -> tuple[str, list[str]]:
+            return "dashscope-file-mgr.oss-cn-beijing.aliyuncs.com", ["47.95.1.1"]
+
+    for model_name in ("qwen3-asr-flash-filetrans", "paraformer-v2"):
+        submitted_bodies: list[dict[str, Any]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path == "/api/v1/douyin/app/v3/fetch_one_video":
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "aweme_detail": {
+                                "video": {
+                                    "duration": 18000,
+                                    "play_addr": {"url_list": ["https://cdn.example.com/dy_video.mp4"]},
+                                }
+                            }
+                        }
+                    },
+                )
+            if path == "/api/v1/uploads":
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "upload_host": "https://dashscope-file-mgr.oss-cn-beijing.aliyuncs.com",
+                            "upload_dir": "tmp/asr",
+                            "oss_access_key_id": "ak",
+                            "signature": "sig",
+                            "policy": "pol",
+                        }
+                    },
+                )
+            if request.url.host == "dashscope-file-mgr.oss-cn-beijing.aliyuncs.com" and request.method == "POST":
+                return httpx.Response(200, text="ok")
+            if path == "/api/v1/services/audio/asr/transcription":
+                import json as _json
+
+                body = _json.loads(request.content.decode("utf-8"))
+                submitted_bodies.append(body)
+                return httpx.Response(200, json={"output": {"task_id": f"task_{model_name}", "task_status": "PENDING"}})
+            if path == f"/api/v1/tasks/task_{model_name}":
+                if model_name.startswith("qwen"):
+                    return httpx.Response(
+                        200,
+                        json={
+                            "output": {
+                                "task_status": "SUCCEEDED",
+                                "result": {
+                                    "transcription_url": "https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/res.json"
+                                },
+                            }
+                        },
+                    )
+                return httpx.Response(
+                    200,
+                    json={
+                        "output": {
+                            "task_status": "SUCCEEDED",
+                            "results": [
+                                {
+                                    "transcription_url": "https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/res.json"
+                                }
+                            ],
+                        }
+                    },
+                )
+            if request.url.host == "dashscope-result-bj.oss-cn-beijing.aliyuncs.com":
+                return httpx.Response(
+                    200,
+                    json={
+                        "properties": {"original_duration_in_milliseconds": 18200},
+                        "transcripts": [
+                            {
+                                "sentences": [
+                                    {"text": "2023年，谷歌 DeepMind 团队在论文中提出："},
+                                    {"text": "语言建模即压缩，预测即压缩，压缩即智能。"},
+                                ]
+                            }
+                        ],
+                    },
+                )
+            return httpx.Response(404)
+
+        ext = TikHubDashScopeExtractor(
+            tikhub_api_key="tk_live_1",
+            dashscope_api_key="ds_live_1",
+            dashscope_asr_model=model_name,
+            ffmpeg_bin=str(tmp_path / "missing_ffmpeg"),
+            media_fetcher=_StubVendorFetcher(),  # type: ignore[arg-type]
+            http_transport=httpx.MockTransport(handler),
+            poll_interval_sec=0.0,
+            sleep_fn=lambda _s: None,
+        )
+        res = ext.extract(
+            platform="douyin",
+            work_url="https://www.douyin.com/video/7400000000000000010",
+            platform_work_id="7400000000000000010",
+        )
+        assert res.source == "paraformer"
+        assert res.duration_sec == 18.2
+        assert "DeepMind" in res.content and "压缩即智能" in res.content
+        assert len(submitted_bodies) == 1
+        if model_name.startswith("qwen"):
+            assert "file_url" in submitted_bodies[0]["input"]
+        else:
+            assert "file_urls" in submitted_bodies[0]["input"]

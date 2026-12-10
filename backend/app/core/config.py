@@ -69,6 +69,7 @@ class AppConfig:
     qushuiyin_api_url: str = ""
     dashscope_api_key: str = ""
     dashscope_base_url: str = "https://dashscope.aliyuncs.com/api/v1"
+    dashscope_asr_model: str = "qwen3-asr-flash-filetrans"
     ytdlp_bin: str = "yt-dlp"
     whisper_api_key: str = ""
     whisper_base_url: str = "https://api.openai.com/v1"
@@ -129,7 +130,8 @@ class AppConfig:
             qushuiyin_api_key=(e.get("QUSHUIYIN_API_KEY", "") or "").strip(),
             qushuiyin_api_url=(e.get("QUSHUIYIN_API_URL", "") or "").strip(),
             dashscope_api_key=(e.get("DASHSCOPE_API_KEY", "") or "").strip(),
-            dashscope_base_url=(e.get("DASHSCOPE_BASE_URL", "https://dashscope.aliyuncs.com/api/v1") or "").strip().rstrip("/"),
+            dashscope_base_url=(e.get("DASHSCOPE_BASE_URL", "https://dashscope.aliyuncs.com/api/v1") or "https://dashscope.aliyuncs.com/api/v1").strip().rstrip("/"),
+            dashscope_asr_model=(e.get("DASHSCOPE_ASR_MODEL", "qwen3-asr-flash-filetrans") or "qwen3-asr-flash-filetrans").strip(),
             ytdlp_bin=(e.get("YTDLP_BIN", "yt-dlp") or "yt-dlp").strip(),
             whisper_api_key=(e.get("WHISPER_API_KEY", "") or "").strip(),
             whisper_base_url=(e.get("WHISPER_BASE_URL", "https://api.openai.com/v1") or "https://api.openai.com/v1").strip().rstrip("/"),
@@ -177,6 +179,12 @@ class AppConfig:
 
     def is_qushuiyin_url_ready(self) -> bool:
         return is_real_configured_endpoint_url(self.qushuiyin_api_url)
+
+    def is_tikhub_dashscope_ready(self) -> bool:
+        """Commercial-grade cloud ASR readiness: TikHub no-watermark direct URL + Alibaba Bailian DashScope
+        (`qwen3-asr-flash-filetrans` / `paraformer-v2`), requiring zero separate watermark service or local GPU.
+        """
+        return bool(self.tikhub_api_key) and bool(self.dashscope_api_key)
 
     def resolve_sensevoice_paths(self) -> tuple[str, str, str]:
         """Return (model_onnx_path, tokens_txt_path, silero_vad_onnx_path_or_empty) when SENSEVOICE_MODEL_DIR is valid."""

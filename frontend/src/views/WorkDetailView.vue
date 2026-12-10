@@ -225,7 +225,7 @@ async function handleExtractTranscript() {
     await apiClient.triggerTranscriptExtract(targetId, false)
     if (workId.value === targetId) {
       transcriptDirty.value = false
-      notify('已触发逐字稿提取，本机 SenseVoice + VAD 正在高精度识别（约 5~15 秒）...')
+      notify('已触发逐字稿提取，云端/本机 ASR 正在高精度转写（约 5~25 秒）...')
       await loadDetail(true)
       pollTranscriptResult(targetId)
     }

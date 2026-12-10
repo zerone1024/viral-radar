@@ -11,6 +11,7 @@ from app.services.ingestion_service import enqueue_or_promote_manual_task_in_tx
 from app.transcripts.base import TranscriptExtractionError, TranscriptExtractionResult, is_image_only_content_type
 from app.transcripts.mock import MockTranscriptExtractor
 from app.transcripts.qushuiyin_paraformer import QushuiyinParaformerExtractor
+from app.transcripts.tikhub_dashscope import TikHubDashScopeExtractor
 from app.transcripts.tikhub_local_whisper import TikHubLocalWhisperExtractor
 from app.transcripts.ytdlp_whisper import YtDlpWhisperExtractor
 
@@ -48,6 +49,17 @@ class TranscriptService:
             media_fetcher=self._media_fetcher,
         )
 
+    def _get_tikhub_dashscope_extractor(self) -> TikHubDashScopeExtractor:
+        return TikHubDashScopeExtractor(
+            tikhub_api_key=self._config.tikhub_api_key,
+            tikhub_base_url=self._config.tikhub_base_url,
+            dashscope_api_key=self._config.dashscope_api_key,
+            dashscope_base_url=self._config.dashscope_base_url,
+            dashscope_asr_model=self._config.dashscope_asr_model,
+            ffmpeg_bin=self._config.ffmpeg_bin,
+            media_fetcher=self._media_fetcher,
+        )
+
     def _get_tikhub_local_whisper_extractor(self) -> TikHubLocalWhisperExtractor:
         return TikHubLocalWhisperExtractor(
             tikhub_api_key=self._config.tikhub_api_key,
@@ -71,7 +83,7 @@ class TranscriptService:
             return True
         if platform in ("douyin", "xhs"):
             ready, _missing = self._config.check_douyin_xhs_asr_readiness()
-            return ready or self._config.is_tikhub_local_whisper_ready()
+            return ready or self._config.is_tikhub_dashscope_ready() or self._config.is_tikhub_local_whisper_ready()
         if platform == "youtube":
             ready, _reason = self._config.check_youtube_asr_readiness()
             return ready
@@ -286,6 +298,10 @@ class TranscriptService:
                         ready, missing = self._config.check_douyin_xhs_asr_readiness()
                         if ready:
                             extracted = self._get_douyin_xhs_extractor().extract(platform, work_url, title)
+                        elif self._config.is_tikhub_dashscope_ready():
+                            extracted = self._get_tikhub_dashscope_extractor().extract(
+                                platform, work_url, title, platform_work_id=platform_work_id
+                            )
                         elif self._config.is_tikhub_local_whisper_ready():
                             extracted = self._get_tikhub_local_whisper_extractor().extract(
                                 platform, work_url, title, platform_work_id=platform_work_id
@@ -311,6 +327,10 @@ class TranscriptService:
                         ready, _missing = self._config.check_douyin_xhs_asr_readiness()
                         if ready:
                             extracted = self._get_douyin_xhs_extractor().extract(platform, work_url, title)
+                        elif self._config.is_tikhub_dashscope_ready():
+                            extracted = self._get_tikhub_dashscope_extractor().extract(
+                                platform, work_url, title, platform_work_id=platform_work_id
+                            )
                         elif self._config.is_tikhub_local_whisper_ready():
                             extracted = self._get_tikhub_local_whisper_extractor().extract(
                                 platform, work_url, title, platform_work_id=platform_work_id
