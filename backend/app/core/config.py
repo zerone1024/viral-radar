@@ -77,6 +77,8 @@ class AppConfig:
     whisper_cli_model: str = "turbo"
     mlx_whisper_bin: str = ""
     mlx_whisper_model: str = "mlx-community/whisper-large-v3-turbo"
+    sensevoice_model_dir: str = ""
+    silero_vad_model: str = ""
     ffmpeg_bin: str = "ffmpeg"
 
     # L2 external / optional inline runner env
@@ -139,6 +141,8 @@ class AppConfig:
                 e.get("MLX_WHISPER_MODEL", "mlx-community/whisper-large-v3-turbo")
                 or "mlx-community/whisper-large-v3-turbo"
             ).strip(),
+            sensevoice_model_dir=(e.get("SENSEVOICE_MODEL_DIR", "") or "").strip(),
+            silero_vad_model=(e.get("SILERO_VAD_MODEL", "") or "").strip(),
             ffmpeg_bin=(e.get("FFMPEG_BIN", "ffmpeg") or "ffmpeg").strip(),
             l2_inline_auto_run=_parse_bool(e.get("L2_INLINE_AUTO_RUN"), False),
             l2_llm_api_key=(e.get("L2_LLM_API_KEY", "") or "").strip(),
@@ -174,15 +178,60 @@ class AppConfig:
     def is_qushuiyin_url_ready(self) -> bool:
         return is_real_configured_endpoint_url(self.qushuiyin_api_url)
 
+    def resolve_sensevoice_paths(self) -> tuple[str, str, str]:
+        """Return (model_onnx_path, tokens_txt_path, silero_vad_onnx_path_or_empty) when SENSEVOICE_MODEL_DIR is valid."""
+        raw_dir = (self.sensevoice_model_dir or "").strip()
+        if not raw_dir:
+            return "", "", ""
+        model_dir = Path(raw_dir).expanduser()
+        if not model_dir.is_dir():
+            return "", "", ""
+        model_file = ""
+        for cand in ("model.int8.onnx", "model.onnx"):
+            p = model_dir / cand
+            if p.is_file():
+                model_file = str(p)
+                break
+        tokens_file = model_dir / "tokens.txt"
+        if not model_file or not tokens_file.is_file():
+            return "", "", ""
+
+        vad_file = ""
+        vad_candidates: list[Path] = []
+        if self.silero_vad_model:
+            vad_candidates.append(Path(self.silero_vad_model).expanduser())
+        vad_candidates.extend([model_dir / "silero_vad.onnx", model_dir.parent / "silero_vad.onnx"])
+        for vp in vad_candidates:
+            if vp.is_file():
+                vad_file = str(vp)
+                break
+        return model_file, str(tokens_file), vad_file
+
+    def is_sensevoice_ready(self) -> bool:
+        model_file, tokens_file, _vad = self.resolve_sensevoice_paths()
+        if not model_file or not tokens_file:
+            return False
+        try:
+            import sherpa_onnx  # noqa: F401
+        except Exception:
+            return False
+        extra_path = os.pathsep.join(
+            [str(Path.home() / ".local" / "bin"), "/opt/homebrew/bin", "/usr/local/bin", os.environ.get("PATH", "")]
+        )
+        return bool(shutil.which(self.ffmpeg_bin, path=extra_path))
+
     def is_tikhub_local_whisper_ready(self) -> bool:
-        """Cross-platform TikHub direct URL + Whisper ASR readiness:
-        Requires TIKHUB_API_KEY plus any explicitly configured Whisper backend:
-        - macOS Apple Silicon: MLX_WHISPER_BIN + ffmpeg
+        """Cross-platform TikHub direct URL + ASR readiness:
+        Requires TIKHUB_API_KEY plus any explicitly configured local/cloud ASR backend:
+        - Recommended Cross-platform Local Chinese/Multi-lang: SENSEVOICE_MODEL_DIR (sherpa-onnx SenseVoice + Silero VAD) + ffmpeg
+        - macOS Apple Silicon CLI: MLX_WHISPER_BIN + ffmpeg
         - Windows/Linux/macOS CLI: WHISPER_CLI_BIN + ffmpeg
-        - Cross-platform / Docker API: WHISPER_API_KEY (OpenAI/Groq/SiliconFlow compatible)
+        - Cross-platform / Docker Cloud API: WHISPER_API_KEY (SiliconFlow SenseVoice / OpenAI / Groq compatible)
         """
         if not self.tikhub_api_key:
             return False
+        if self.is_sensevoice_ready():
+            return True
         extra_path = os.pathsep.join(
             [str(Path.home() / ".local" / "bin"), "/opt/homebrew/bin", "/usr/local/bin", os.environ.get("PATH", "")]
         )

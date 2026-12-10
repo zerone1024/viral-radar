@@ -83,16 +83,13 @@
 - **L1 快评（控费防爆账）**：
   - 严格 6 字段 JSON Schema 输出（摘要、1–4 条核心爆因、置信度、注意事项、`时效 / 长青` 生命周期判定与理由）；
   - **两阶段持久化预扣账本（默认 `$0.50/天` 硬上限）**：发请求前先写入 SQLite 预扣最坏费用上界（`10⁻¹² USD` 向上取整），进程崩溃重启绝不超支，从旧备份恢复当日自动冻结至次日零点。
-- **L2 五维深度拆解 + SOP 沉淀**：
-  - 拆解**开场钩子、叙事结构、情绪与传播触发点、可直接复用要素、不可复制背景**，一键写入 **SOP 选题模式库**；
-  - 支持两种执行方式：**内置网页直跑模式**（`L2_INLINE_AUTO_RUN=true`，点击后几秒直出结果）或 **外部 Worker API 模式**（Bearer Token + UUID 租约防重 + 零依赖脚本 `scripts/l2_worker.py`）。
+- **L2 五维深度拆解 + 自动联动逐字稿 + SOP 沉淀**：
+  - 点击「手动入队 L2 / 重入 L2 队列」时，若视频尚无逐字稿且已配置 ASR，系统**自动先提取并保存逐字稿填充至页面**，再结合逐字稿全文执行五维深度拆解（**开场钩子、叙事结构、情绪与传播触发点、可直接复用要素、不可复制背景**），一键写入 **SOP 选题模式库**；
+  - 支持两种执行方式：**内置网页直跑模式**（`L2_INLINE_AUTO_RUN=true`，点击后直出结果）或 **外部 Worker API 模式**（Bearer Token + UUID 租约防重 + 零依赖脚本 `scripts/l2_worker.py`）。
 
-### 4. 跨平台逐字稿提取（支持本机免费 & 云端双路线）
-- **TikHub 无水印直链 + Whisper 三后端自动路由**：
-  - **macOS Apple Silicon（M1~M4）**：本机免费 `mlx-whisper` + `ffmpeg`（5 分钟中文视频约 20 秒出稿，零 API 费）；
-  - **Windows / Linux / Intel Mac**：本机免费 `openai-whisper` CLI + `ffmpeg`（支持 NVIDIA CUDA 加速与 CPU）；
-  - **全平台 / Docker（零显卡）**：OpenAI / Groq / 硅基流动兼容 `/audio/transcriptions` 云端 API（免装 `ffmpeg` 亦可直传识别）。
-- 同时支持**去水印 + 阿里云百炼 Paraformer-v2** 与 **YouTube `yt-dlp` + Whisper**；
+### 4. 跨平台高精度逐字稿提取（SenseVoice + Silero VAD + 中文标点）
+- **主力本机免费方案（Windows / macOS / Linux CPU 全通用）**：复用 TikHub 无水印直链 + `ffmpeg` + **`sherpa-onnx`（阿里通义 SenseVoice INT8 + Silero VAD 人声切分 + CT-Transformer 中英标点恢复）**——非自回归架构从根源杜绝 Whisper 幻觉复读，自带中文标点，无需 PyTorch 与显卡，5~10 分钟中文口播视频 10~20 秒出稿；
+- **云端零本地模型方案**：支持硅基流动 `FunAudioLLM/SenseVoiceSmall` / OpenAI / Groq 兼容 `/audio/transcriptions` API（免装 `ffmpeg` 亦可工作），以及去水印 + 阿里云百炼 Paraformer-v2、YouTube `yt-dlp` + Whisper；
 - 纯图文作品直达 `not_applicable` 不阻塞 L2；前端支持**人工粘贴/精校逐字稿**（最高优先级，绝不被后台 ASR 覆盖）。
 
 ### 5. 防破图封面代理 & 生产级安全
@@ -118,9 +115,9 @@ Viral Radar 采用**全插件化适配器设计**，所有外部接口均为**�
 |---|---|---|---|---|---|
 | **多平台数据采集** | **[TikHub API](https://api.tikhub.io)** | 托管采集抖音（含抖音号/短链解析 `sec_uid`）、小红书、YouTube 创作者资料、作品指标及无水印视频直链，无需登录个人账号、零封号风险 | 采集真实数据推荐 | 按量计费（单次采集极低）；也可不配，通过网页 JSON 导入或 `/api/v1/sync/*` 推入自有数据 | `TIKHUB_API_KEY`<br>`TIKHUB_BASE_URL` |
 | **L1 快评 & L2 深度拆解** | **[DeepSeek API](https://platform.deepseek.com)**（或任意 OpenAI 兼容模型） | 执行 L1 六字段控费快评（默认 `deepseek-flash`）与 L2 五维深度拆解 + SOP 提炼；兼容 OpenAI / 硅基流动 / OpenRouter / 本地 Ollama 等 `/v1/chat/completions` 接口 | 开启 AI 归因必选 | 极低成本，内置默认 `$0.50/天` 硬上限预扣账本防止失控 | `DEEPSEEK_API_KEY`（或 `LLM_API_KEY`）<br>`L1_BASE_URL` / `L1_MODEL`<br>`L2_LLM_API_KEY` / `L2_LLM_MODEL` |
-| **逐字稿（方案 A · Mac 免费）** | **[mlx-whisper](https://github.com/ml-explore/mlx-examples)** + **FFmpeg** | 配合 TikHub 无水印直链，在 Apple Silicon Mac 上本机离线转写中文/英文视频逐字稿 | 可选（四选一） | **完全免费**，无需云端 ASR 费用 | `MLX_WHISPER_BIN`<br>`MLX_WHISPER_MODEL`<br>`FFMPEG_BIN` |
-| **逐字稿（方案 B · Win/Linux 免费）** | **[openai-whisper](https://github.com/openai/whisper)** CLI + **FFmpeg** | 配合 TikHub 无水印直链，在 Windows / Linux / Intel Mac 上本机转写（支持 NVIDIA CUDA / CPU） | 可选（四选一） | **完全免费**，无需云端 ASR 费用 | `WHISPER_CLI_BIN`<br>`WHISPER_CLI_MODEL`<br>`FFMPEG_BIN` |
-| **逐字稿（方案 C · 云端免显卡）** | **OpenAI / Groq / 硅基流动 Whisper API** | 兼容 `/v1/audio/transcriptions` 的云端语音转写，适合 Docker 部署或无本地算力机器 | 可选（四选一） | 按时长计费（部分平台提供免费额度）；免装 `ffmpeg` 亦可直传 MP4 | `WHISPER_API_KEY`<br>`WHISPER_BASE_URL`<br>`WHISPER_MODEL` |
+| **逐字稿（方案 A · 全平台免费推荐）** | **[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)**（**SenseVoice INT8 + Silero VAD + CT-Transformer 标点**）+ **FFmpeg** | 配合 TikHub 无水印直链，全平台 CPU 本地离线转写中/英/粤/日/韩语音，抗 BGM、永不鬼畜复读、自带标点 | **推荐（四选一）** | **100% 免费**，无需显卡，一键 `python3 scripts/download_sensevoice.py` 下载模型 | `SENSEVOICE_MODEL_DIR`<br>`SILERO_VAD_MODEL`<br>`FFMPEG_BIN` |
+| **逐字稿（方案 B · 云端免显卡）** | **[硅基流动](https://siliconflow.cn) `FunAudioLLM/SenseVoiceSmall`** / OpenAI / Groq API | 兼容 `/v1/audio/transcriptions` 的云端语音转写，适合 Docker 或不想下本地模型的机器 | 可选（四选一） | 按时长计费（含新人免费额度）；免装 `ffmpeg` 亦可直传 MP4 | `WHISPER_API_KEY`<br>`WHISPER_BASE_URL`<br>`WHISPER_MODEL` |
+| **逐字稿（方案 C · 本机 Whisper）** | **`mlx-whisper`（Mac）** / **`openai-whisper`（Win/Linux）** + **FFmpeg** | 备选本机 Whisper CLI（已内置防幻觉复读参数与中文标点引导） | 可选（四选一） | **完全免费** | `MLX_WHISPER_BIN` / `WHISPER_CLI_BIN`<br>`FFMPEG_BIN` |
 | **逐字稿（方案 D · 百炼云端）** | **去水印解析服务 + [阿里云百炼 DashScope Paraformer-v2](https://help.aliyun.com/zh/model-studio/)** | 通过去水印 API 拿直链并调用百炼 Paraformer-v2 异步转写中文语音 | 可选（四选一） | 按量计费；不配时也可直接在详情页手动粘贴逐字稿 | `QUSHUIYIN_API_URL`<br>`QUSHUIYIN_API_KEY`<br>`DASHSCOPE_API_KEY` |
 | **YouTube 音轨提取** | **[yt-dlp](https://github.com/yt-dlp/yt-dlp)** | 搭配 Whisper 提取 YouTube 视频音轨生成逐字稿 | 可选 | **开源免费** | `YTDLP_BIN` |
 
@@ -206,14 +203,14 @@ npm run dev
 - **零 Key 快速体验**：点击仪表盘「**一键加载演示数据**」，立即浏览全部 8 个页面；
 - **接入真实数据**：填入 `TIKHUB_API_KEY` 与 `DEEPSEEK_API_KEY` 后重启后端，前往「**创作者**」页添加抖音号 / 小红书 ID / YouTube 频道并点击右侧 `↻` 立即扫描，即可看到真实作品、WebP 封面、三信号爆款分级、DeepSeek 拆解与 SOP 沉淀。
 
-### 第 4 步（可选）：开启自动逐字稿（按系统选一种）
+### 第 4 步（可选）：开启自动逐字稿（强烈推荐方案 A）
 
 | 运行平台 | 推荐方案 | 安装依赖 | `.env` 关键配置（搭配 `TIKHUB_API_KEY`） |
 |---|---|---|---|
-| **macOS（M1~M4）** | 本机免费 `mlx-whisper` | `brew install ffmpeg`<br>`uv tool install mlx-whisper` | `MLX_WHISPER_BIN=mlx_whisper`<br>`FFMPEG_BIN=ffmpeg` |
-| **Windows / Linux / Intel Mac** | 本机免费 `openai-whisper` CLI（支持 CUDA / CPU） | Windows：`winget install Gyan.FFmpeg`<br>`uv tool install openai-whisper` | `WHISPER_CLI_BIN=whisper`<br>`WHISPER_CLI_MODEL=turbo`<br>`FFMPEG_BIN=ffmpeg` |
-| **全平台 / Docker（零显卡）** | 云端 Whisper 兼容 API（OpenAI / Groq / 硅基流动） | 无需装本地模型（免 `ffmpeg` 亦可直传 MP4） | `WHISPER_API_KEY=sk-...`<br>`WHISPER_BASE_URL=https://api.openai.com/v1`<br>`WHISPER_MODEL=whisper-1` |
-| **全平台（传统云端）** | 去水印解析 + 阿里云百炼 Paraformer-v2 | 无需装本地工具 | `QUSHUIYIN_API_URL=...`<br>`QUSHUIYIN_API_KEY=...`<br>`DASHSCOPE_API_KEY=...` |
+| **全平台推荐（Win / Mac / Linux）** | **本机免费 SenseVoice + Silero VAD + 中文标点**（零复读、免显卡） | 安装 `ffmpeg`（Mac：`brew install ffmpeg`；Win：`winget install Gyan.FFmpeg`）<br>一键下模型：`python3 scripts/download_sensevoice.py` | `SENSEVOICE_MODEL_DIR=<脚本输出路径>`<br>`SILERO_VAD_MODEL=<脚本输出路径>`<br>`FFMPEG_BIN=ffmpeg` |
+| **全平台 / Docker（零本地模型）** | 云端兼容 API（推荐硅基流动 `FunAudioLLM/SenseVoiceSmall`） | 无需装本地模型（免 `ffmpeg` 亦可直传 MP4） | `WHISPER_API_KEY=sk-...`<br>`WHISPER_BASE_URL=https://api.siliconflow.cn/v1`<br>`WHISPER_MODEL=FunAudioLLM/SenseVoiceSmall` |
+| **本机 Whisper 备选** | Mac `mlx-whisper` 或 Win/Linux `openai-whisper` CLI | `uv tool install mlx-whisper` 或 `openai-whisper` | `MLX_WHISPER_BIN=mlx_whisper` 或 `WHISPER_CLI_BIN=whisper`<br>`FFMPEG_BIN=ffmpeg` |
+| **传统云端方案** | 去水印解析 + 阿里云百炼 Paraformer-v2 | 无需装本地工具 | `QUSHUIYIN_API_URL=...`<br>`QUSHUIYIN_API_KEY=...`<br>`DASHSCOPE_API_KEY=...` |
 
 ---
 

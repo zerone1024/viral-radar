@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import array
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
+import threading
 from typing import Any
+import wave
 
 import httpx
 
@@ -16,6 +19,11 @@ from app.core.safe_media import (
     validate_platform_work_url,
 )
 from app.transcripts.base import TranscriptExtractionError, TranscriptExtractionResult
+
+_SENSEVOICE_LOCK = threading.Lock()
+_SENSEVOICE_RECOGNIZER_CACHE: dict[tuple[str, str, str], Any] = {}
+_PUNCT_MODEL_CACHE: dict[str, Any] = {}
+_ZH_PUNCT_PROMPT = "以下是普通话视频口播内容，请使用简体中文并正确添加中文标点符号。"
 
 
 def _extract_douyin_aweme_id(platform_work_id: str, work_url: str) -> str:
@@ -41,7 +49,6 @@ def _collect_douyin_media_urls(aweme_detail: dict[str, Any]) -> tuple[list[str],
             if s and s.startswith(("http://", "https://")) and s not in urls:
                 urls.append(s)
 
-    # Fallback to music track only if no video stream URL exists
     if not urls:
         music_urls = ((aweme_detail.get("music") or {}).get("play_url") or {}).get("url_list") or []
         for u in music_urls:
@@ -87,12 +94,80 @@ def _is_mlx_whisper_binary(exe_path: str) -> bool:
     return "mlx_whisper" in name or "mlx-whisper" in name
 
 
+def _clean_sensevoice_text(raw: str) -> str:
+    # Strip any residual special SenseVoice rich-text markers like <|zh|>, <|NEUTRAL|>, <|Speech|>
+    cleaned = re.sub(r"<\|[^|>]+\|>", "", raw or "")
+    # Collapse spurious spaces between single uppercase ASCII letters (e.g. "A I" -> "AI", "G P T" -> "GPT")
+    cleaned = re.sub(
+        r"(?<![A-Za-z])([A-Z](?: [A-Z])+)(?![A-Za-z])",
+        lambda m: m.group(1).replace(" ", ""),
+        cleaned,
+    )
+    # Remove redundant spaces directly adjacent to CJK characters
+    cleaned = re.sub(r"([\u4e00-\u9fff]) +([A-Za-z0-9])", r"\1\2", cleaned)
+    cleaned = re.sub(r"([A-Za-z0-9]) +([\u4e00-\u9fff])", r"\1\2", cleaned)
+    cleaned = re.sub(r"[ \t]+", " ", cleaned).strip()
+    return cleaned
+
+
+def _load_punct_model(punct_onnx_path: str) -> Any:
+    import sherpa_onnx
+
+    with _SENSEVOICE_LOCK:
+        punct = _PUNCT_MODEL_CACHE.get(punct_onnx_path)
+        if punct is None:
+            cfg = sherpa_onnx.OfflinePunctuationConfig(
+                model=sherpa_onnx.OfflinePunctuationModelConfig(
+                    ct_transformer=punct_onnx_path,
+                    num_threads=2,
+                    provider="cpu",
+                )
+            )
+            punct = sherpa_onnx.OfflinePunctuation(cfg)
+            _PUNCT_MODEL_CACHE[punct_onnx_path] = punct
+        return punct
+
+
+def _discover_punct_model(model_dir: Path) -> str:
+    candidates = [
+        model_dir / "punct.int8.onnx",
+        model_dir.parent / "sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12-int8" / "model.int8.onnx",
+        model_dir.parent / "sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12" / "model.onnx",
+    ]
+    for p in candidates:
+        if p.is_file():
+            return str(p)
+    return ""
+
+
+def _load_sensevoice_recognizer(model_path: str, tokens_path: str, lang: str) -> Any:
+    import sherpa_onnx
+
+    cache_key = (model_path, tokens_path, lang)
+    with _SENSEVOICE_LOCK:
+        rec = _SENSEVOICE_RECOGNIZER_CACHE.get(cache_key)
+        if rec is None:
+            num_threads = max(1, min(4, os.cpu_count() or 2))
+            rec = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+                model=model_path,
+                tokens=tokens_path,
+                num_threads=num_threads,
+                language=lang or "auto",
+                use_itn=True,
+                provider="cpu",
+            )
+            _SENSEVOICE_RECOGNIZER_CACHE[cache_key] = rec
+        return rec
+
+
 class TikHubLocalWhisperExtractor:
     """Cross-platform Douyin / XHS transcript extractor using TikHub no-watermark direct URL + ffmpeg
-    paired with any available Whisper backend:
-      1. Apple Silicon `mlx_whisper` CLI (macOS M-series)
-      2. Generic cross-platform `whisper` CLI (Windows / Linux / macOS, e.g. `openai-whisper`)
-      3. OpenAI / Groq / SiliconFlow compatible Whisper HTTP API (zero local GPU required, works in Docker)
+    paired with the best available local or cloud ASR backend (in priority order):
+      1. Local `sherpa-onnx` SenseVoice + Silero VAD (RECOMMENDED: non-autoregressive, zero repetition
+         hallucination, built-in Chinese punctuation & BGM resilience, cross-platform CPU on Win/Mac/Linux)
+      2. Apple Silicon `mlx_whisper` CLI (with anti-hallucination flags)
+      3. Generic cross-platform `whisper` CLI (with anti-hallucination flags)
+      4. OpenAI / SiliconFlow (`FunAudioLLM/SenseVoiceSmall`) / Groq compatible `/audio/transcriptions` API
 
     Strictly preserves platform URL whitelist, SafeMediaFetcher SSRF & size caps, and `shell=False` subprocess calls.
     """
@@ -103,6 +178,8 @@ class TikHubLocalWhisperExtractor:
         tikhub_api_key: str,
         tikhub_base_url: str = "https://api.tikhub.io",
         media_fetcher: SafeMediaFetcher | None = None,
+        sensevoice_model_dir: str = "",
+        silero_vad_model: str = "",
         mlx_whisper_bin: str = "",
         mlx_whisper_model: str = "mlx-community/whisper-large-v3-turbo",
         whisper_cli_bin: str = "",
@@ -117,6 +194,8 @@ class TikHubLocalWhisperExtractor:
         self._tikhub_api_key = (tikhub_api_key or "").strip()
         self._tikhub_base_url = (tikhub_base_url or "https://api.tikhub.io").rstrip("/")
         self._media_fetcher = media_fetcher or SafeMediaFetcher()
+        self._sensevoice_model_dir = (sensevoice_model_dir or "").strip()
+        self._silero_vad_model = (silero_vad_model or "").strip()
         self._mlx_whisper_bin = (mlx_whisper_bin or "").strip()
         self._mlx_whisper_model = (mlx_whisper_model or "mlx-community/whisper-large-v3-turbo").strip()
         self._whisper_cli_bin = (whisper_cli_bin or "").strip()
@@ -127,6 +206,32 @@ class TikHubLocalWhisperExtractor:
         self._ffmpeg_bin = (ffmpeg_bin or "ffmpeg").strip()
         self._timeout_sec = timeout_sec
         self._transport = transport
+
+    def _resolve_sensevoice_files(self) -> tuple[str, str, str]:
+        if not self._sensevoice_model_dir:
+            return "", "", ""
+        model_dir = Path(self._sensevoice_model_dir).expanduser()
+        if not model_dir.is_dir():
+            return "", "", ""
+        model_file = ""
+        for cand in ("model.int8.onnx", "model.onnx"):
+            p = model_dir / cand
+            if p.is_file():
+                model_file = str(p)
+                break
+        tokens_file = model_dir / "tokens.txt"
+        if not model_file or not tokens_file.is_file():
+            return "", "", ""
+        vad_file = ""
+        vad_candidates: list[Path] = []
+        if self._silero_vad_model:
+            vad_candidates.append(Path(self._silero_vad_model).expanduser())
+        vad_candidates.extend([model_dir / "silero_vad.onnx", model_dir.parent / "silero_vad.onnx"])
+        for vp in vad_candidates:
+            if vp.is_file():
+                vad_file = str(vp)
+                break
+        return model_file, str(tokens_file), vad_file
 
     def _resolve_media_urls(self, platform: str, platform_work_id: str, work_url: str) -> tuple[list[str], float | None]:
         if not self._tikhub_api_key:
@@ -168,6 +273,98 @@ class TikHubLocalWhisperExtractor:
 
             raise TranscriptExtractionError(f"unsupported_platform:{platform}")
 
+    def _transcribe_via_sensevoice(
+        self,
+        model_path: str,
+        tokens_path: str,
+        vad_path: str,
+        wav_audio: Path,
+        lang: str,
+    ) -> str:
+        """Local cross-platform SenseVoice + Silero VAD via sherpa-onnx (non-autoregressive, zero repetition loop)."""
+        try:
+            import sherpa_onnx
+        except Exception as exc:
+            raise TranscriptExtractionError("sherpa_onnx_not_installed") from exc
+
+        with wave.open(str(wav_audio), "rb") as wf:
+            sample_rate = wf.getframerate()
+            raw = array.array("h")
+            raw.frombytes(wf.readframes(wf.getnframes()))
+            pad = [0.0] * int(sample_rate * 0.3)
+            samples = pad + [s / 32768.0 for s in raw] + pad
+
+        sv_lang = lang if lang in ("zh", "en", "ja", "ko", "yue") else "auto"
+        recognizer = _load_sensevoice_recognizer(model_path, tokens_path, sv_lang)
+
+        segments_text: list[str] = []
+
+        def _decode_chunk(chunk_samples: list[float]) -> None:
+            if not chunk_samples:
+                return
+            stream = recognizer.create_stream()
+            stream.accept_waveform(sample_rate, chunk_samples)
+            recognizer.decode_stream(stream)
+            txt = _clean_sensevoice_text(getattr(stream.result, "text", ""))
+            if txt:
+                segments_text.append(txt)
+
+        if vad_path:
+            vad_cfg = sherpa_onnx.VadModelConfig()
+            vad_cfg.silero_vad.model = vad_path
+            vad_cfg.silero_vad.threshold = 0.35
+            vad_cfg.silero_vad.min_silence_duration = 0.45
+            vad_cfg.silero_vad.min_speech_duration = 0.15
+            vad_cfg.silero_vad.max_speech_duration = 25.0
+            vad_cfg.sample_rate = sample_rate
+            vad_cfg.num_threads = 1
+            vad = sherpa_onnx.VoiceActivityDetector(vad_cfg, buffer_size_in_seconds=120)
+
+            window_size = int(vad_cfg.silero_vad.window_size)
+            for idx in range(0, len(samples), window_size):
+                frame = samples[idx : idx + window_size]
+                if len(frame) < window_size:
+                    frame = frame + [0.0] * (window_size - len(frame))
+                vad.accept_waveform(frame)
+                while not vad.empty():
+                    seg = vad.front
+                    _decode_chunk(list(seg.samples))
+                    vad.pop()
+            vad.flush()
+            while not vad.empty():
+                seg = vad.front
+                _decode_chunk(list(seg.samples))
+                vad.pop()
+        else:
+            # Fixed 25-second non-overlapping windows when silero_vad.onnx is not present
+            chunk_len = sample_rate * 25
+            for idx in range(0, len(samples), chunk_len):
+                _decode_chunk(samples[idx : idx + chunk_len])
+
+        # Fallback: if VAD threshold filtered everything out on a quiet track, decode fixed windows directly
+        if not segments_text and vad_path:
+            chunk_len = sample_rate * 25
+            for idx in range(0, len(samples), chunk_len):
+                _decode_chunk(samples[idx : idx + chunk_len])
+
+        punct_path = _discover_punct_model(Path(model_path).parent)
+        if punct_path and segments_text:
+            try:
+                punct_engine = _load_punct_model(punct_path)
+                punctuated: list[str] = []
+                for seg_txt in segments_text:
+                    # Feed segments in <= 300-char slices so CT-Transformer stays well within its max token window
+                    if len(seg_txt) <= 300:
+                        punctuated.append(punct_engine.add_punctuation(seg_txt).strip())
+                    else:
+                        pieces = [seg_txt[i : i + 260] for i in range(0, len(seg_txt), 260)]
+                        punctuated.append("".join(punct_engine.add_punctuation(p).strip() for p in pieces))
+                segments_text = [s for s in punctuated if s]
+            except Exception:
+                pass
+
+        return "\n".join(segments_text).strip()
+
     def _transcribe_via_mlx_cli(self, whisper_exe: str, wav_audio: Path, tmp_path: Path, lang: str, env: dict[str, str]) -> str:
         cmd = [
             whisper_exe,
@@ -182,9 +379,17 @@ class TikHubLocalWhisperExtractor:
             "txt",
             "--language",
             lang,
+            "--condition-on-previous-text",
+            "False",
+            "--compression-ratio-threshold",
+            "2.0",
+            "--no-speech-threshold",
+            "0.6",
             "--verbose",
             "False",
         ]
+        if lang == "zh":
+            cmd.extend(["--initial-prompt", _ZH_PUNCT_PROMPT])
         ws_res = subprocess.run(
             cmd,
             shell=False,
@@ -201,7 +406,7 @@ class TikHubLocalWhisperExtractor:
         return out_txt.read_text(encoding="utf-8", errors="replace").strip()
 
     def _transcribe_via_generic_cli(self, whisper_exe: str, wav_audio: Path, tmp_path: Path, lang: str, env: dict[str, str]) -> str:
-        """Cross-platform `openai-whisper` CLI (Windows / Linux / Intel macOS)."""
+        """Cross-platform `openai-whisper` CLI (Windows / Linux / Intel macOS) with anti-hallucination flags."""
         cmd = [
             whisper_exe,
             str(wav_audio),
@@ -213,9 +418,17 @@ class TikHubLocalWhisperExtractor:
             "txt",
             "--language",
             lang,
+            "--condition_on_previous_text",
+            "False",
+            "--compression_ratio_threshold",
+            "2.0",
+            "--no_speech_threshold",
+            "0.6",
             "--verbose",
             "False",
         ]
+        if lang == "zh":
+            cmd.extend(["--initial_prompt", _ZH_PUNCT_PROMPT])
         ws_res = subprocess.run(
             cmd,
             shell=False,
@@ -235,7 +448,7 @@ class TikHubLocalWhisperExtractor:
         raise TranscriptExtractionError("whisper_cli_missing_output_txt")
 
     def _transcribe_via_api(self, audio_path: Path, lang: str) -> str:
-        """OpenAI / Groq / SiliconFlow compatible `/audio/transcriptions` endpoint (cross-platform & Docker-ready)."""
+        """OpenAI / SiliconFlow (`FunAudioLLM/SenseVoiceSmall`) / Groq compatible `/audio/transcriptions` endpoint."""
         if not self._whisper_api_key:
             raise TranscriptExtractionError("whisper_api_key_unconfigured")
         endpoint = f"{self._whisper_base_url}/audio/transcriptions"
@@ -260,7 +473,14 @@ class TikHubLocalWhisperExtractor:
             raise TranscriptExtractionError("whisper_api_empty_transcript")
         return text
 
-    def _select_backend(self, env: dict[str, str]) -> tuple[str, str]:
+    def _select_backend(self, env: dict[str, str]) -> tuple[str, Any]:
+        model_file, tokens_file, vad_file = self._resolve_sensevoice_files()
+        if model_file and tokens_file:
+            try:
+                import sherpa_onnx  # noqa: F401
+                return "sensevoice", (model_file, tokens_file, vad_file)
+            except Exception:
+                pass
         path_env = env.get("PATH")
         if self._mlx_whisper_bin:
             mlx_exe = shutil.which(self._mlx_whisper_bin, path=path_env)
@@ -283,9 +503,9 @@ class TikHubLocalWhisperExtractor:
     ) -> TranscriptExtractionResult:
         clean_url = validate_platform_work_url(platform, work_url)
         env = _build_subprocess_env()
-        backend_kind, whisper_exe = self._select_backend(env)
+        backend_kind, backend_target = self._select_backend(env)
         ffmpeg_exe = shutil.which(self._ffmpeg_bin, path=env.get("PATH"))
-        if backend_kind in ("mlx_cli", "generic_cli") and not ffmpeg_exe:
+        if backend_kind in ("sensevoice", "mlx_cli", "generic_cli") and not ffmpeg_exe:
             raise TranscriptExtractionError("ffmpeg_not_found")
 
         media_urls, duration_sec = self._resolve_media_urls(platform, platform_work_id, clean_url)
@@ -313,7 +533,7 @@ class TikHubLocalWhisperExtractor:
             raise TranscriptExtractionError(f"media_download_failed:{type(last_err).__name__ if last_err else 'empty'}")
 
         lang = "zh" if platform in ("douyin", "xhs") else "en"
-        with tempfile.TemporaryDirectory(prefix="viral_radar_whisper_") as tmp_dir:
+        with tempfile.TemporaryDirectory(prefix="viral_radar_asr_") as tmp_dir:
             tmp_path = Path(tmp_dir)
             raw_media = tmp_path / "input.mp4"
             raw_media.write_bytes(media_bytes)
@@ -346,10 +566,13 @@ class TikHubLocalWhisperExtractor:
                     raise TranscriptExtractionError(f"ffmpeg_extract_audio_failed:{(ff_res.stderr or '')[-240:]}")
                 audio_input = wav_audio
 
-            if backend_kind == "mlx_cli":
-                content = self._transcribe_via_mlx_cli(whisper_exe, audio_input, tmp_path, lang, env)
+            if backend_kind == "sensevoice":
+                model_file, tokens_file, vad_file = backend_target
+                content = self._transcribe_via_sensevoice(model_file, tokens_file, vad_file, audio_input, lang)
+            elif backend_kind == "mlx_cli":
+                content = self._transcribe_via_mlx_cli(str(backend_target), audio_input, tmp_path, lang, env)
             elif backend_kind == "generic_cli":
-                content = self._transcribe_via_generic_cli(whisper_exe, audio_input, tmp_path, lang, env)
+                content = self._transcribe_via_generic_cli(str(backend_target), audio_input, tmp_path, lang, env)
             else:
                 content = self._transcribe_via_api(audio_input, lang)
 

@@ -642,8 +642,41 @@ async def trigger_work_l1(request: Request, work_id: int = Path(..., ge=1)):
 @router.post("/works/{work_id}/analyze/l2")
 async def trigger_work_l2(request: Request, work_id: int = Path(..., ge=1)) -> dict[str, Any]:
     container = request.app.state.container
+
+    def _enqueue_l2_with_auto_transcript() -> dict[str, Any]:
+        res = container.l2_service.enqueue_manual_l2(work_id)
+        auto_tr = False
+        with container.db.read_connection() as conn:
+            wrow = conn.execute(
+                "SELECT id, is_demo, platform, content_type FROM works WHERE id = ?",
+                (work_id,),
+            ).fetchone()
+            tr_row = conn.execute(
+                "SELECT status, source, content FROM transcripts WHERE work_id = ?",
+                (work_id,),
+            ).fetchone()
+            active_tr_q = conn.execute(
+                "SELECT id FROM analysis_queue "
+                "WHERE work_id = ? AND task_type = 'transcript' AND status IN ('pending', 'processing') LIMIT 1",
+                (work_id,),
+            ).fetchone()
+        if wrow is not None:
+            from app.transcripts.base import is_image_only_content_type
+
+            is_video = not is_image_only_content_type(str(wrow["content_type"] or ""))
+            has_tr_content = tr_row is not None and tr_row["status"] == "completed" and bool(str(tr_row["content"] or "").strip())
+            is_manual_tr = tr_row is not None and tr_row["source"] == "manual" and bool(str(tr_row["content"] or "").strip())
+            asr_ready = container.transcript_service.is_platform_asr_ready(
+                str(wrow["platform"]),
+                is_demo=bool(wrow["is_demo"]),
+            )
+            if is_video and not has_tr_content and not is_manual_tr and active_tr_q is None and asr_ready:
+                container.transcript_service.trigger_manual_extract(work_id, force_overwrite_manual=False)
+                auto_tr = True
+        return {**res, "transcript_auto_triggered": auto_tr}
+
     try:
-        res = await asyncio.to_thread(container.l2_service.enqueue_manual_l2, work_id)
+        res = await asyncio.to_thread(_enqueue_l2_with_auto_transcript)
         container.wake_workers()
         return res
     except KeyError as exc:

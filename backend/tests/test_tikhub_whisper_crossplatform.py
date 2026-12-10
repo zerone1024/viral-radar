@@ -11,7 +11,7 @@ import pytest
 
 from app.core.config import AppConfig
 from app.transcripts.base import TranscriptExtractionError
-from app.transcripts.tikhub_local_whisper import TikHubLocalWhisperExtractor
+from app.transcripts.tikhub_local_whisper import TikHubLocalWhisperExtractor, _clean_sensevoice_text
 
 
 def _write_exec_script(path: Path, body: str) -> Path:
@@ -82,6 +82,67 @@ def test_crossplatform_whisper_readiness_matrix(tmp_path: Path) -> None:
         }
     )
     assert cfg_no_ffmpeg.is_tikhub_local_whisper_ready() is False
+
+    # 6. SenseVoice + Silero VAD directory + ffmpeg -> True
+    sv_dir = tmp_path / "sv_model"
+    sv_dir.mkdir()
+    (sv_dir / "model.int8.onnx").write_bytes(b"ONNX")
+    (sv_dir / "tokens.txt").write_text("a 1\n", encoding="utf-8")
+    vad_path = tmp_path / "silero_vad.onnx"
+    vad_path.write_bytes(b"VAD")
+    cfg_sv = AppConfig.from_env(
+        {
+            "TIKHUB_API_KEY": "tk_test_123",
+            "SENSEVOICE_MODEL_DIR": str(sv_dir),
+            "FFMPEG_BIN": str(fake_ffmpeg),
+        }
+    )
+    m_path, t_path, v_path = cfg_sv.resolve_sensevoice_paths()
+    assert m_path.endswith("model.int8.onnx") and t_path.endswith("tokens.txt") and v_path == str(vad_path)
+    assert cfg_sv.is_sensevoice_ready() is True
+    assert cfg_sv.is_tikhub_local_whisper_ready() is True
+
+
+def test_clean_sensevoice_text_and_l2_auto_triggers_transcript(make_client) -> None:
+    assert _clean_sensevoice_text("<|zh|><|NEUTRAL|><|Speech|>用 A I 和 G P T 写稿") == "用AI和GPT写稿"
+
+    from app.collectors.base import StandardizedAccount, StandardizedPost
+
+    token = "TOK_L2_AUTO_TR"
+    client, c = make_client(sub_dir="l2_auto_tr", transcript_mode="mock", l1_mode="mock", worker_api_token=token)
+    c.ingestion_service.ingest_creator_batch(
+        is_demo=0,
+        platform="douyin",
+        platform_id="u_l2_tr",
+        account=StandardizedAccount(name="L2AutoTr", followers=20_000),
+        posts=[
+            StandardizedPost(id="b1", title="Base1", create_time=1700000100, likes=100, content_type="视频", work_url="https://www.douyin.com/video/1"),
+            StandardizedPost(id="b2", title="Base2", create_time=1700000200, likes=100, content_type="视频", work_url="https://www.douyin.com/video/2"),
+            StandardizedPost(id="b3", title="OrdinaryVideo", create_time=1700000300, likes=120, content_type="视频", work_url="https://www.douyin.com/video/3"),
+        ],
+        batch_observed_at="2026-12-09T10:00:00+08:00",
+    )
+    with c.db.read_connection() as conn:
+        wid = int(conn.execute("SELECT id FROM works WHERE platform_work_id = 'b3'").fetchone()["id"])
+
+    # Triggering L2 on a video with no transcript auto-enqueues transcript extraction first
+    resp = client.post(f"/api/v1/works/{wid}/analyze/l2")
+    assert resp.status_code == 200
+    assert resp.json()["transcript_auto_triggered"] is True
+
+    # L2 waits until transcript completes
+    claim1 = client.post("/api/v1/worker/l2/claim", headers={"Authorization": f"Bearer {token}"}, json={"worker_id": "w1", "limit": 5})
+    assert claim1.status_code == 200 and claim1.json()["tasks"] == []
+
+    # Drain transcript -> L2 immediately becomes claimable WITH the freshly saved transcript!
+    c.transcript_service.drain_runnable_queue(max_tasks=5)
+    claim2 = client.post("/api/v1/worker/l2/claim", headers={"Authorization": f"Bearer {token}"}, json={"worker_id": "w1", "limit": 5})
+    assert claim2.status_code == 200
+    tasks = claim2.json()["tasks"]
+    assert len(tasks) == 1
+    assert tasks[0]["work"]["id"] == wid
+    assert tasks[0]["transcript_status"] == "completed"
+    assert isinstance(tasks[0]["transcript"], dict) and len(tasks[0]["transcript"]["content"]) > 0
 
 
 def test_tikhub_whisper_api_backend_douyin_and_xhs_without_ffmpeg(tmp_path: Path) -> None:
@@ -174,6 +235,7 @@ audio = pathlib.Path(args[0])
 out_dir = pathlib.Path(args[args.index("--output_dir") + 1])
 model = args[args.index("--model") + 1]
 assert "--output_format" in args and args[args.index("--output_format") + 1] == "txt"
+assert "--condition_on_previous_text" in args and args[args.index("--condition_on_previous_text") + 1] == "False"
 (out_dir / f"{audio.stem}.txt").write_text(f"generic_cli:{model}:逐字稿成功", encoding="utf-8")
 """,
     )
@@ -185,6 +247,7 @@ args = sys.argv[1:]
 out_dir = pathlib.Path(args[args.index("--output-dir") + 1])
 out_name = args[args.index("--output-name") + 1]
 model = args[args.index("--model") + 1]
+assert "--condition-on-previous-text" in args and args[args.index("--condition-on-previous-text") + 1] == "False"
 (out_dir / f"{out_name}.txt").write_text(f"mlx_cli:{model}:逐字稿成功", encoding="utf-8")
 """,
     )

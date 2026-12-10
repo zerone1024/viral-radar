@@ -53,6 +53,8 @@ class TranscriptService:
             tikhub_api_key=self._config.tikhub_api_key,
             tikhub_base_url=self._config.tikhub_base_url,
             media_fetcher=self._media_fetcher,
+            sensevoice_model_dir=self._config.sensevoice_model_dir,
+            silero_vad_model=self._config.silero_vad_model,
             mlx_whisper_bin=self._config.mlx_whisper_bin,
             mlx_whisper_model=self._config.mlx_whisper_model,
             whisper_cli_bin=self._config.whisper_cli_bin,
@@ -62,6 +64,18 @@ class TranscriptService:
             whisper_model=self._config.whisper_model,
             ffmpeg_bin=self._config.ffmpeg_bin,
         )
+
+    def is_platform_asr_ready(self, platform: str, is_demo: bool = False) -> bool:
+        """Return True if automatic transcript extraction can run for this platform in the current configuration."""
+        if is_demo or self._config.transcript_mode == "mock":
+            return True
+        if platform in ("douyin", "xhs"):
+            ready, _missing = self._config.check_douyin_xhs_asr_readiness()
+            return ready or self._config.is_tikhub_local_whisper_ready()
+        if platform == "youtube":
+            ready, _reason = self._config.check_youtube_asr_readiness()
+            return ready
+        return False
 
     def _get_youtube_extractor(self) -> YtDlpWhisperExtractor:
         if self._youtube is not None:

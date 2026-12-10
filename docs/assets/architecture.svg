@@ -180,9 +180,9 @@
   <rect x="658" y="362" width="54" height="19" rx="5" fill="#ECFDF5"/>
   <text x="685" y="375" text-anchor="middle" class="pill-text" fill="#059669">逐字稿</text>
   <text x="720" y="376" class="card-title">跨平台语音转写 ASR</text>
-  <text x="658" y="398" class="card-sub">Mac mlx-whisper · Win/Linux whisper CLI</text>
-  <text x="658" y="416" class="card-sub">Whisper 云端 API · 百炼 Paraformer-v2</text>
-  <text x="658" y="434" class="card-meta">纯图文免转写 · 人工稿最高优先级不覆盖</text>
+  <text x="658" y="398" class="card-sub">本机 SenseVoice + Silero VAD + 标点</text>
+  <text x="658" y="416" class="card-sub">云端硅基流动 / Whisper API / 百炼</text>
+  <text x="658" y="434" class="card-meta">点 L2 自动提稿 · 人工稿最高优先级</text>
 
   <!-- Card 3D: SafeMediaFetcher -->
   <g filter="url(#cardShadow)">

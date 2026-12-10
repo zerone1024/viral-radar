@@ -16,6 +16,7 @@ const loading = ref(true)
 const activeTab = ref<'L1' | 'L2'>('L1')
 const showFrozenSamples = ref(false)
 const manualTranscriptText = ref('')
+const transcriptDirty = ref(false)
 const statusToast = ref('')
 const savingTranscript = ref(false)
 const savingSop = ref(false)
@@ -41,6 +42,7 @@ async function loadDetail(preserveEditorOnSameWork = false) {
     detail.value = null
     loadedWorkId.value = null
     manualTranscriptText.value = ''
+    transcriptDirty.value = false
     showFrozenSamples.value = false
   }
   loading.value = switchingWork || !detail.value
@@ -53,8 +55,12 @@ async function loadDetail(preserveEditorOnSameWork = false) {
     }
     detail.value = res
     loadedWorkId.value = res.work.id
+    const serverTranscript = res.transcript?.content || ''
     if (!preserveEditorOnSameWork || switchingWork) {
-      manualTranscriptText.value = res.transcript?.content || ''
+      manualTranscriptText.value = serverTranscript
+      transcriptDirty.value = false
+    } else if (!transcriptDirty.value && serverTranscript && serverTranscript !== manualTranscriptText.value) {
+      manualTranscriptText.value = serverTranscript
     }
   } finally {
     if (seq === latestLoadSeq && workId.value === targetId) {
@@ -95,13 +101,21 @@ async function handleRegrade() {
   }
 }
 
-async function pollAnalysisResult(targetId: number, level: 'L1' | 'L2') {
-  for (let i = 0; i < 40; i += 1) {
+async function pollAnalysisResult(targetId: number, level: 'L1' | 'L2', expectAutoTranscript = false) {
+  let announcedTranscript = !expectAutoTranscript
+  for (let i = 0; i < 90; i += 1) {
     await new Promise((resolve) => setTimeout(resolve, 1500))
     if (workId.value !== targetId) return
     await loadDetail(true)
     const d = detail.value
     if (!d || d.work.id !== targetId) return
+    if (level === 'L2' && !announcedTranscript && d.transcript?.status === 'completed' && d.transcript.content) {
+      announcedTranscript = true
+      if (!transcriptDirty.value) {
+        manualTranscriptText.value = d.transcript.content
+      }
+      notify('逐字稿已自动提取并填充保存，正在结合逐字稿执行 DeepSeek L2 深度拆解...')
+    }
     const q = level === 'L1' ? d.l1_state?.queue : d.l2_state?.queue
     if (level === 'L1' && d.l1_analysis && (!q || q.status === 'completed')) {
       notify('DeepSeek L1 快评已完成')
@@ -140,11 +154,16 @@ async function handleEnqueueL2() {
   const targetId = loadedWorkId.value
   if (!targetId || targetId !== workId.value) return
   try {
-    await apiClient.triggerWorkL2(targetId)
+    const res = await apiClient.triggerWorkL2(targetId)
     if (workId.value === targetId) {
-      notify('L2 深度拆解已入队，正在等待 DeepSeek 执行并回写...')
+      const autoTr = Boolean(res?.transcript_auto_triggered)
+      notify(
+        autoTr
+          ? '正在自动提取逐字稿并填充保存，完成后立即结合逐字稿执行 DeepSeek L2 深度拆解...'
+          : 'L2 深度拆解已入队，正在结合逐字稿执行并回写...'
+      )
       await loadDetail(true)
-      pollAnalysisResult(targetId, 'L2')
+      pollAnalysisResult(targetId, 'L2', autoTr)
     }
   } catch (err: any) {
     if (workId.value === targetId) notify(`L2 入队失败: ${err?.message}`)
@@ -205,7 +224,8 @@ async function handleExtractTranscript() {
   try {
     await apiClient.triggerTranscriptExtract(targetId, false)
     if (workId.value === targetId) {
-      notify('已触发逐字稿提取，本机 Whisper 正在识别（首次需下载模型，约 10~40 秒）...')
+      transcriptDirty.value = false
+      notify('已触发逐字稿提取，本机 SenseVoice + VAD 正在高精度识别（约 5~15 秒）...')
       await loadDetail(true)
       pollTranscriptResult(targetId)
     }
@@ -668,6 +688,7 @@ const maxSnapMetric = computed(() => {
           rows="7"
           placeholder="在此粘贴或精校逐字稿 / 图文笔记内容（手动保存后标记为人工稿，绝不会被后台自动 ASR 覆盖）..."
           class="w-full rounded-xl border border-zinc-200 p-3.5 text-sm text-zinc-800 leading-relaxed focus:outline-none focus:border-zinc-400"
+          @input="transcriptDirty = true"
         />
 
         <div class="flex items-center justify-between">
