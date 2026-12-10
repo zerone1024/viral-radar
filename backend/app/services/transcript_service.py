@@ -9,6 +9,7 @@ from app.core.safe_media import SafeMediaError, SafeMediaFetcher
 from app.db.sqlite import SQLiteCoordinator
 from app.services.ingestion_service import enqueue_or_promote_manual_task_in_tx
 from app.transcripts.base import TranscriptExtractionError, TranscriptExtractionResult, is_image_only_content_type
+from app.transcripts.llm_proofread import proofread_transcript_with_llm
 from app.transcripts.mock import MockTranscriptExtractor
 from app.transcripts.qushuiyin_paraformer import QushuiyinParaformerExtractor
 from app.transcripts.tikhub_dashscope import TikHubDashScopeExtractor
@@ -343,6 +344,28 @@ class TranscriptService:
                     raise TranscriptExtractionError(f"unsupported_platform:{platform}")
         except (TranscriptExtractionError, SafeMediaError, Exception) as exc:
             err_msg = self._redactor.redact_text(f"{type(exc).__name__}:{exc}")
+
+        if (
+            extracted is not None
+            and extracted.source != "mock"
+            and is_demo == 0
+            and self._config.transcript_llm_proofread
+            and self._config.effective_l1_api_key
+        ):
+            proofread_text = proofread_transcript_with_llm(
+                extracted.content,
+                title=title,
+                base_url=self._config.l1_base_url_env or "https://api.deepseek.com/v1",
+                api_key=self._config.effective_l1_api_key,
+                model=self._config.l1_model_env or "deepseek-flash",
+            )
+            if proofread_text:
+                extracted = TranscriptExtractionResult(
+                    content=proofread_text,
+                    source=extracted.source,
+                    language=extracted.language,
+                    duration_sec=extracted.duration_sec,
+                )
 
         return self.commit_extraction_result(
             queue_id=queue_id,

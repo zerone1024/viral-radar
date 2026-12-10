@@ -23,6 +23,7 @@ from app.core.safe_media import (
     validate_platform_work_url,
 )
 from app.transcripts.base import TranscriptExtractionError, TranscriptExtractionResult
+from app.transcripts.llm_proofread import format_readable_paragraphs
 from app.transcripts.tikhub_local_whisper import (
     _build_subprocess_env,
     _collect_douyin_media_urls,
@@ -441,29 +442,20 @@ class TikHubDashScopeExtractor:
                 raise TranscriptExtractionError("dashscope_result_invalid_json") from exc
 
             transcripts_arr = tr_json.get("transcripts") or []
-            segments: list[str] = []
+            raw_parts: list[str] = []
             for tr in transcripts_arr:
-                if isinstance(tr, dict):
-                    if isinstance(tr.get("sentences"), list) and tr["sentences"]:
-                        # Join sentences into clean readable paragraphs (every ~4 sentences or ~180 chars)
-                        para_buf: list[str] = []
-                        para_len = 0
-                        for sent in tr["sentences"]:
-                            if not isinstance(sent, dict):
-                                continue
-                            s_txt = str(sent.get("text") or "").strip()
-                            if not s_txt:
-                                continue
-                            para_buf.append(s_txt)
-                            para_len += len(s_txt)
-                            if para_len >= 160:
-                                segments.append("".join(para_buf))
-                                para_buf = []
-                                para_len = 0
-                        if para_buf:
-                            segments.append("".join(para_buf))
-                    elif tr.get("text"):
-                        segments.append(str(tr["text"]).strip())
+                if not isinstance(tr, dict):
+                    continue
+                if tr.get("text"):
+                    raw_parts.append(str(tr["text"]).strip())
+                elif isinstance(tr.get("sentences"), list) and tr["sentences"]:
+                    joined = "".join(
+                        str(sent.get("text") or "").strip()
+                        for sent in tr["sentences"]
+                        if isinstance(sent, dict) and sent.get("text")
+                    )
+                    if joined:
+                        raw_parts.append(joined)
 
             props = tr_json.get("properties") or {}
             if props.get("original_duration_in_milliseconds"):
@@ -473,7 +465,7 @@ class TikHubDashScopeExtractor:
                 if isinstance(dur_ms, (int, float)) and dur_ms > 0:
                     duration_sec = round(float(dur_ms) / 1000.0, 2) if dur_ms > 3600 else round(float(dur_ms), 2)
 
-            final_text = "\n".join(s for s in segments if s).strip()
+            final_text = format_readable_paragraphs("\n".join(s for s in raw_parts if s))
             if not final_text:
                 raise TranscriptExtractionError("dashscope_empty_transcript_text")
 

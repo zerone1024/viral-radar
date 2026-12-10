@@ -437,3 +437,53 @@ def test_tikhub_dashscope_qwen3_asr_flash_and_paraformer_v2(tmp_path: Path) -> N
             assert "file_url" in submitted_bodies[0]["input"]
         else:
             assert "file_urls" in submitted_bodies[0]["input"]
+
+
+def test_format_readable_paragraphs_and_llm_proofread_length_guard() -> None:
+    from app.transcripts.llm_proofread import format_readable_paragraphs, proofread_transcript_with_llm
+
+    # Never splits mid-sentence! Merges broken acoustic newline inside a sentence.
+    broken = "可以把AI送回昨日世界去反复预测已经发生\n了未来，这家公司叫 Abaco。"
+    fixed = format_readable_paragraphs(broken, target_chars=20)
+    assert "已经发生了未来" in fixed
+    assert "\n了未来" not in fixed
+
+    # Proofread succeeds when length is preserved; falls back when LLM tries to summarize (<65% length)
+    raw = "对于我来说，飞book5.2号也不好用。2023年，谷歌DEMN同队提出预测即压缩，压缩即智能。他们推出了 Time Portal 时光机。"
+
+    def good_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": "对于我来说，GPT-5.2 也不好用。2023年，谷歌 DeepMind 团队提出预测即压缩，压缩即智能。他们推出了 Time Portal 时光机。"
+                        }
+                    }
+                ]
+            },
+        )
+
+    out_ok = proofread_transcript_with_llm(
+        raw,
+        title="AI 模型训练原理",
+        base_url="https://api.deepseek.com/v1",
+        api_key="sk_test",
+        model="deepseek-flash",
+        transport=httpx.MockTransport(good_handler),
+    )
+    assert "DeepMind" in out_ok and "GPT-5.2" in out_ok
+
+    def summary_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"choices": [{"message": {"content": "简短总结。"}}]})
+
+    out_fallback = proofread_transcript_with_llm(
+        raw,
+        title="AI 模型训练原理",
+        base_url="https://api.deepseek.com/v1",
+        api_key="sk_test",
+        model="deepseek-flash",
+        transport=httpx.MockTransport(summary_handler),
+    )
+    assert "Time Portal" in out_fallback and out_fallback != "简短总结。"

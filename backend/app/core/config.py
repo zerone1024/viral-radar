@@ -81,6 +81,7 @@ class AppConfig:
     sensevoice_model_dir: str = ""
     silero_vad_model: str = ""
     ffmpeg_bin: str = "ffmpeg"
+    transcript_llm_proofread: bool = False
 
     # L2 external / optional inline runner env
     l2_inline_auto_run: bool = False
@@ -146,6 +147,7 @@ class AppConfig:
             sensevoice_model_dir=(e.get("SENSEVOICE_MODEL_DIR", "") or "").strip(),
             silero_vad_model=(e.get("SILERO_VAD_MODEL", "") or "").strip(),
             ffmpeg_bin=(e.get("FFMPEG_BIN", "ffmpeg") or "ffmpeg").strip(),
+            transcript_llm_proofread=_parse_bool(e.get("TRANSCRIPT_LLM_PROOFREAD"), False),
             l2_inline_auto_run=_parse_bool(e.get("L2_INLINE_AUTO_RUN"), False),
             l2_llm_api_key=(e.get("L2_LLM_API_KEY", "") or "").strip(),
             l2_llm_base_url=(e.get("L2_LLM_BASE_URL", "https://api.deepseek.com/v1") or "https://api.deepseek.com/v1").strip().rstrip("/"),

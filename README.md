@@ -87,8 +87,9 @@
   - 点击「手动入队 L2 / 重入 L2 队列」时，若视频尚无逐字稿且已配置 ASR，系统**自动先提取并保存逐字稿填充至页面**，再结合逐字稿全文执行五维深度拆解（**开场钩子、叙事结构、情绪与传播触发点、可直接复用要素、不可复制背景**），一键写入 **SOP 选题模式库**；
   - 支持两种执行方式：**内置网页直跑模式**（`L2_INLINE_AUTO_RUN=true`，点击后直出结果）或 **外部 Worker API 模式**（Bearer Token + UUID 租约防重 + 零依赖脚本 `scripts/l2_worker.py`）。
 
-### 4. 跨平台高精度逐字稿提取（云端阿里云百炼 Qwen3-ASR-Flash / 本机免费 SenseVoice）
+### 4. 跨平台高精度逐字稿提取（云端阿里云百炼 Qwen3-ASR-Flash + 可选 DeepSeek 轻量纠错）
 - **商业级首选（推荐，Win / Mac / Linux / Docker 零本地模型）**：直接复用 `TIKHUB_API_KEY` 获取抖音/小红书无水印直链，**只需再填 1 个阿里云百炼 `DASHSCOPE_API_KEY`** 即可调用最新 **`qwen3-asr-flash-filetrans`**（或 `paraformer-v2`）云端大模型语音识别——中英专有名词、抗 BGM 与标点分段均达商业级水准，无需另买去水印接口或 OSS 存储桶；
+- **可选 DeepSeek 轻量保真纠错（`TRANSCRIPT_LLM_PROOFREAD=true`）**：在 ASR 出稿后结合视频标题与上下文，分段修正残留的同音专有名词与误断句（内置长度防缩写守卫，绝不删减或改写口播原意）；
 - **本机免费离线备选**：支持 `sherpa-onnx`（SenseVoice INT8 + Silero VAD + 中文标点）、Whisper 兼容 API（硅基流动 / OpenAI / Groq）及 YouTube `yt-dlp` + Whisper；
 - 纯图文作品直达 `not_applicable` 不阻塞 L2；前端支持**人工粘贴/精校逐字稿**（最高优先级，绝不被后台 ASR 覆盖）。
 
